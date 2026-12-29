@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin background job queue and orchestration engine (`v0.1.0`, `Lin >= 0.22.0`) with swappable `JobBroker` backends, priority scheduling, delayed and recurring cron jobs, deduplication locks, dead-letter management, bounded concurrent workers, and Prometheus exposition metrics.
+Pure-Lin background job queue and orchestration engine (`v0.1.2`, `Lin >= 0.22.0-rc.1`) with swappable `JobBroker` backends, priority scheduling, delayed and recurring cron jobs, deduplication locks, dead-letter management, bounded concurrent workers, and Prometheus exposition metrics.
 
 ## Features
 
@@ -24,11 +24,11 @@ Pure-Lin background job queue and orchestration engine (`v0.1.0`, `Lin >= 0.22.0
 
 ## Installation
 
-Add `queue` to your `lin.toml` (requires `lin = ">=0.22.0"`):
+Add `queue` to your `lin.toml` (requires `lin = ">=0.22.0-rc.1"`):
 
 ```toml
 [dependencies]
-queue = { pkg = "lin-community/queue", version = ">=0.1.0" }
+queue = { pkg = "lin-community/queue", version = ">=0.1.2" }
 ```
 
 ## Quick Start
@@ -60,19 +60,19 @@ let promText = stats.FormatPrometheus("app_jobs")
 
 ## Benchmarks
 
-Verified on `Lin 0.22.0-dev` snapshot (native, commit `c3b948d`, measured with default compiler optimization settings):
+Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `lin bench . --samples 5 --time 200ms`):
 
-| Benchmark | Time |
-| --- | --- |
-| `BenchJobQueueMemoryEnqueueDequeueAck` | `2.7 us` |
-| `BenchJobQueueRedisWireEncode` | `3.2 us` |
-| `BenchJobQueuePrometheusStatsFormat` | `2.4 us` |
+| Benchmark | `0.1.1` | `0.1.2` | Speedup | Heap / Allocs (`0.1.1 -> 0.1.2`) |
+| --- | --- | --- | --- | --- |
+| `BenchJobQueueMemoryEnqueueDequeueAck` | `2.2 us` | **`1.5 us`** | **1.47×** | `1.1 KB / 9a` -> **`304 B / 5a`** |
+| `BenchJobQueueRedisWireEncode` | `3.1 us` | **`628.9 ns`** | **4.93×** | `1.2 KB / 24a` -> **`256 B / 1a`** |
+| `BenchJobQueuePrometheusStatsFormat` | `2.4 us` | **`1.7 us`** | **1.41×** | `2.2 KB / 6a` -> **`2.0 KB / 2a`** |
 
 ## Cross-Target Support & Status
 
-- Checked with zero warnings on `native --include-tests`, `x86_64-linux`, and `wasm32-wasi` (`WorkerPool` and `cron`-backed `RecurringScheduler` use `HAS_THREADS`; a built-in 5-field lock-free `RecurringScheduler` fallback runs on `!HAS_THREADS` / `wasm32-wasi`, and `LiveRedisExecutor` requires `HAS_NET`).
+- Checked with zero warnings on `native --include-tests`, `x86_64-linux --include-tests`, `x86_64-windows --include-tests`, `wasm32-wasi`, and `js-none` (`WorkerPool` and `cron`-backed `RecurringScheduler` use `HAS_THREADS`; a built-in 5-field lock-free `RecurringScheduler` fallback runs on `!HAS_THREADS` / `wasm32-wasi`, and `LiveRedisExecutor` requires `HAS_NET`).
 - Dependencies: `lin-community/cron` (`>=0.1.2`), `lin-community/db` (`>=0.2.0`), `lin-community/redis` (`>=0.2.4`).
-- **Status / Honest Limits**: Unit, worker concurrency (`--race`), and scheduling tests pass (`4/4`). `RedisBroker` and `SqlBroker` are currently verified via offline protocol simulators and `MockDriver` rather than live external Redis/Postgres/MySQL servers.
+- **Status / Honest Limits**: Unit, worker concurrency (`--race`), and scheduling tests pass (`7/7`). `RedisBroker` and `SqlBroker` are currently verified via offline protocol simulators and `MockDriver` rather than live external Redis/Postgres/MySQL servers.
 
 ## Verification
 

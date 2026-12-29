@@ -24,21 +24,180 @@ struct RedisBrokerState {
 	deduplicated: I64
 }
 
-fun JobFieldEncode(job: Job) -> String {
-	// Compact pipe-safe field serialization using length-prefixed segments (`len:val`).
-	let fields: List[String] = [
-		job.id, job.queue, job.kind, job.payload, job.priority.ToString(), job.state.ToString(),
-		job.attempts.ToString(), job.maxAttempts.ToString(), job.runAtMs.ToString(), job.uniqueKey,
-		job.uniqueTtlMs.ToString(), job.createdAtMs.ToString(), job.updatedAtMs.ToString(),
-		job.lastError,
-	]
-	let sb = StringBuilder.New()
-	for f in fields {
-		sb.AppendI64(f.Len())
-		sb.AppendByte(b':')
-		sb.Append(f)
-		sb.AppendByte(b';')
+@Inline
+@NoGC
+fun I64DecimalLen(v: I64) -> I64 {
+	if v == 0 {
+		return 1
 	}
+	var len: I64 = 0
+	var x = v
+	if x < 0 {
+		len = 2
+		let q = x / 10
+		x = -q
+	}
+	for x > 0 {
+		len += 1
+		x = x / 10
+	}
+	len
+}
+
+@Inline
+@NoGC
+fun SegByteLen(contentLen: I64) -> I64 {
+	I64DecimalLen(contentLen) + 2 + contentLen
+}
+
+@Inline
+fun AppendLenPrefixedStr(sb: StringBuilder, s: String) {
+	sb.AppendI64(s.Len())
+	sb.AppendByte(b':')
+	sb.Append(s)
+	sb.AppendByte(b';')
+}
+
+@Inline
+fun AppendLenPrefixedI64(sb: StringBuilder, v: I64) {
+	sb.AppendI64(I64DecimalLen(v))
+	sb.AppendByte(b':')
+	sb.AppendI64(v)
+	sb.AppendByte(b';')
+}
+
+fun JobEncodedByteLen(job: Job, stateStr: String) -> I64 {
+	SegByteLen(job.id.Len()) + SegByteLen(job.queue.Len()) + SegByteLen(job.kind.Len()) +
+		SegByteLen(job.payload.Len()) + SegByteLen(I64DecimalLen(job.priority)) +
+		SegByteLen(stateStr.Len()) + SegByteLen(I64DecimalLen(job.attempts)) +
+		SegByteLen(I64DecimalLen(job.maxAttempts)) + SegByteLen(I64DecimalLen(job.runAtMs)) +
+		SegByteLen(job.uniqueKey.Len()) + SegByteLen(I64DecimalLen(job.uniqueTtlMs)) +
+		SegByteLen(I64DecimalLen(job.createdAtMs)) + SegByteLen(I64DecimalLen(job.updatedAtMs)) +
+		SegByteLen(job.lastError.Len())
+}
+
+fun WriteJobFieldsToBuilder(sb: StringBuilder, job: Job, stateStr: String) {
+	AppendLenPrefixedStr(sb, job.id)
+	AppendLenPrefixedStr(sb, job.queue)
+	AppendLenPrefixedStr(sb, job.kind)
+	AppendLenPrefixedStr(sb, job.payload)
+	AppendLenPrefixedI64(sb, job.priority)
+	AppendLenPrefixedStr(sb, stateStr)
+	AppendLenPrefixedI64(sb, job.attempts)
+	AppendLenPrefixedI64(sb, job.maxAttempts)
+	AppendLenPrefixedI64(sb, job.runAtMs)
+	AppendLenPrefixedStr(sb, job.uniqueKey)
+	AppendLenPrefixedI64(sb, job.uniqueTtlMs)
+	AppendLenPrefixedI64(sb, job.createdAtMs)
+	AppendLenPrefixedI64(sb, job.updatedAtMs)
+	AppendLenPrefixedStr(sb, job.lastError)
+}
+
+@Inline
+@NoGC
+fun CopyBytesToWireBuf(var buf: Array[U8, 1024], pos: I64, src: Slice[U8]) -> I64 {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		buf[pos + i] = src[i]
+		i += 1
+	}
+	pos + n
+}
+
+@Inline
+@NoGC
+fun PutI64ToWireBuf(var buf: Array[U8, 1024], pos: I64, val: I64) -> I64 {
+	var p = pos
+	var v = val
+	if v == 0 {
+		buf[p] = b'0'
+		return p + 1
+	}
+	if v < 0 {
+		buf[p] = b'-'
+		p += 1
+		var digits = Array[U8, 24].Zero()
+		var dLen: I64 = 0
+		for v != 0 {
+			let rem = v % 10
+			let absRem = if rem < 0 { -rem } else { rem }
+			digits[dLen] = (b'0' as I64 + absRem) as U8
+			dLen += 1
+			v = v / 10
+		}
+		var d = dLen - 1
+		for d >= 0 {
+			buf[p] = digits[d]
+			p += 1
+			d -= 1
+		}
+		return p
+	}
+	var digits = Array[U8, 24].Zero()
+	var dLen: I64 = 0
+	for v > 0 {
+		digits[dLen] = (b'0' as I64 + v % 10) as U8
+		dLen += 1
+		v = v / 10
+	}
+	var d = dLen - 1
+	for d >= 0 {
+		buf[p] = digits[d]
+		p += 1
+		d -= 1
+	}
+	p
+}
+
+@Inline
+@NoGC
+fun PutLenPrefixedSlice(var buf: Array[U8, 1024], pos: I64, src: Slice[U8]) -> I64 {
+	var p = PutI64ToWireBuf(var buf, pos, src.Len())
+	buf[p] = b':'
+	p = CopyBytesToWireBuf(var buf, p + 1, src)
+	buf[p] = b';'
+	p + 1
+}
+
+@Inline
+@NoGC
+fun PutLenPrefixedI64Buf(var buf: Array[U8, 1024], pos: I64, val: I64) -> I64 {
+	var p = PutI64ToWireBuf(var buf, pos, I64DecimalLen(val))
+	buf[p] = b':'
+	p = PutI64ToWireBuf(var buf, p + 1, val)
+	buf[p] = b';'
+	p + 1
+}
+
+fun WriteJobFieldsToWireBuf(var buf: Array[U8, 1024], pos: I64, job: Job, stateStr: String) -> I64 {
+	var p = PutLenPrefixedSlice(var buf, pos, job.id.Bytes())
+	p = PutLenPrefixedSlice(var buf, p, job.queue.Bytes())
+	p = PutLenPrefixedSlice(var buf, p, job.kind.Bytes())
+	p = PutLenPrefixedSlice(var buf, p, job.payload.Bytes())
+	p = PutLenPrefixedI64Buf(var buf, p, job.priority)
+	p = PutLenPrefixedSlice(var buf, p, stateStr.Bytes())
+	p = PutLenPrefixedI64Buf(var buf, p, job.attempts)
+	p = PutLenPrefixedI64Buf(var buf, p, job.maxAttempts)
+	p = PutLenPrefixedI64Buf(var buf, p, job.runAtMs)
+	p = PutLenPrefixedSlice(var buf, p, job.uniqueKey.Bytes())
+	p = PutLenPrefixedI64Buf(var buf, p, job.uniqueTtlMs)
+	p = PutLenPrefixedI64Buf(var buf, p, job.createdAtMs)
+	p = PutLenPrefixedI64Buf(var buf, p, job.updatedAtMs)
+	PutLenPrefixedSlice(var buf, p, job.lastError.Bytes())
+}
+
+fun JobFieldEncode(job: Job) -> String {
+	// Compact pipe-safe field serialization using length-prefixed segments (`len:val;`).
+	let stateStr = job.state.ToString()
+	let totalLen = JobEncodedByteLen(job, stateStr)
+	if totalLen <= 1024 {
+		var buf = Array[U8, 1024].Zero()
+		let p = WriteJobFieldsToWireBuf(var buf, 0, job, stateStr)
+		return String.FromBytes(buf.AsSlice()[0..p])
+	}
+	let sb = StringBuilder.WithCapacity(totalLen)
+	WriteJobFieldsToBuilder(sb, job, stateStr)
 	sb.Build()
 }
 
@@ -49,51 +208,100 @@ fun ParseI64OrZero(s: String) -> I64 {
 	}
 }
 
+struct ParsedI64 {
+	ok: Bool
+	val: I64
+}
+
+@NoGC
+fun ParseStrictI64Slice(bs: Slice[U8], start: I64, end: I64) -> ParsedI64 {
+	if start >= end {
+		return ParsedI64{ ok: false; val: 0 }
+	}
+	var i = start
+	var neg = false
+	if bs[i] == b'-' {
+		neg = true
+		i += 1
+		if i >= end {
+			return ParsedI64{ ok: false; val: 0 }
+		}
+	}
+	var acc: I64 = 0
+	for i < end {
+		let b = bs[i]
+		if b < b'0' || b > b'9' {
+			return ParsedI64{ ok: false; val: 0 }
+		}
+		let d = (b - b'0') as I64
+		if neg {
+			if acc < (-9223372036854775807 - 1 + d) / 10 {
+				return ParsedI64{ ok: false; val: 0 }
+			}
+			acc = acc * 10 - d
+		} else {
+			if acc > (9223372036854775807 - d) / 10 {
+				return ParsedI64{ ok: false; val: 0 }
+			}
+			acc = acc * 10 + d
+		}
+		i += 1
+	}
+	ParsedI64{ ok: true; val: acc }
+}
+
 fun JobFieldDecode(raw: String) -> ?Job {
-	let fields: List[String] = []
-	let n = raw.Len()
-	var i = 0
+	let bs = raw.Bytes()
+	let n = bs.Len()
+	var starts = Array[I64, 14].Zero()
+	var ends = Array[I64, 14].Zero()
+	var count: I64 = 0
+	var i: I64 = 0
 	for i < n {
 		var colon = i
-		for colon < n && raw.ByteAt(colon) != b':' {
+		for colon < n && bs[colon] != b':' {
 			colon += 1
 		}
 		if colon >= n {
 			return .None
 		}
-		let len = match redis.ParseStrictI64(raw.Slice(i, colon)) {
-			.Some(v) => v
-			.None => return .None
-		}
-		let valStart = colon + 1
-		let valEnd = valStart + len
-		if len < 0 || valEnd > n {
+		let parsedLen = ParseStrictI64Slice(bs, i, colon)
+		if !parsedLen.ok || parsedLen.val < 0 {
 			return .None
 		}
-		fields.Push(raw.Slice(valStart, valEnd))
+		let valStart = colon + 1
+		let valEnd = valStart + parsedLen.val
+		if valEnd > n {
+			return .None
+		}
+		if count < 14 {
+			starts[count] = valStart
+			ends[count] = valEnd
+		}
+		count += 1
 		i = valEnd
-		if i < n && raw.ByteAt(i) == b';' {
+		if i < n && bs[i] == b';' {
 			i += 1
 		}
 	}
-	if fields.Len() < 14 {
+	if count < 14 {
 		return .None
 	}
 	.Some(Job{
-		id: fields[0]
-		queue: fields[1]
-		kind: fields[2]
-		payload: fields[3]
-		priority: ParseI64OrZero(fields[4])
-		state: ParseJobState(fields[5])
-		attempts: ParseI64OrZero(fields[6])
-		maxAttempts: ParseI64OrZero(fields[7])
-		runAtMs: ParseI64OrZero(fields[8])
-		uniqueKey: fields[9]
-		uniqueTtlMs: ParseI64OrZero(fields[10])
-		createdAtMs: ParseI64OrZero(fields[11])
-		updatedAtMs: ParseI64OrZero(fields[12])
-		lastError: fields[13]
+		id: raw.Slice(starts[0], ends[0])
+		queue: raw.Slice(starts[1], ends[1])
+		kind: raw.Slice(starts[2], ends[2])
+		payload: raw.Slice(starts[3], ends[3])
+		priority: ParseStrictI64Slice(bs, starts[4], ends[4]).val
+		state: ParseJobState(raw.Slice(starts[5], ends[5]))
+		attempts: ParseStrictI64Slice(bs, starts[6], ends[6]).val
+		maxAttempts: ParseStrictI64Slice(bs, starts[7], ends[7]).val
+		runAtMs: ParseStrictI64Slice(bs, starts[8], ends[8]).val
+		uniqueKey: raw.Slice(starts[9], ends[9])
+		uniqueTtlMs: ParseStrictI64Slice(bs, starts[10], ends[10]).val
+		createdAtMs: ParseStrictI64Slice(bs, starts[11], ends[11]).val
+		updatedAtMs: ParseStrictI64Slice(bs, starts[12], ends[12]).val
+		lastError: raw.Slice(starts[13], ends[13])
 	})
 }
 
@@ -166,19 +374,138 @@ def RedisBroker {
 
 	/// Encodes a RESP2 `SET <uniqKey> <jobId> PX <ttl> NX` wire frame via `redis.EncodeCommand`.
 	pub fun BuildDedupWireCommand(self, uniqueKey: String, jobId: String, ttlMs: I64) -> String {
-		redis.EncodeCommand(["SET", self.KeyUniqueLock(uniqueKey), jobId, "PX", ttlMs.ToString(), "NX"])
+		let pfx = self.cfg.keyPrefix
+		let keyLen = pfx.Len() + 6 + uniqueKey.Len()
+		let ttlLen = I64DecimalLen(ttlMs)
+		let estCap = 64 + keyLen + jobId.Len() + ttlLen
+		if estCap <= 1024 {
+			var buf = Array[U8, 1024].Zero()
+			var p = CopyBytesToWireBuf(var buf, 0, b"*6\r\n$3\r\nSET\r\n$")
+			p = PutI64ToWireBuf(var buf, p, keyLen)
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n")
+			p = CopyBytesToWireBuf(var buf, p, pfx.Bytes())
+			p = CopyBytesToWireBuf(var buf, p, b":uniq:")
+			p = CopyBytesToWireBuf(var buf, p, uniqueKey.Bytes())
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n$")
+			p = PutI64ToWireBuf(var buf, p, jobId.Len())
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n")
+			p = CopyBytesToWireBuf(var buf, p, jobId.Bytes())
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n$2\r\nPX\r\n$")
+			p = PutI64ToWireBuf(var buf, p, ttlLen)
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n")
+			p = PutI64ToWireBuf(var buf, p, ttlMs)
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n$2\r\nNX\r\n")
+			return String.FromBytes(buf.AsSlice()[0..p])
+		}
+		let sb = StringBuilder.WithCapacity(estCap)
+		sb.Append("*6\r\n$3\r\nSET\r\n$")
+		sb.AppendI64(keyLen)
+		sb.Append("\r\n")
+		sb.Append(pfx)
+		sb.Append(":uniq:")
+		sb.Append(uniqueKey)
+		sb.Append("\r\n$")
+		sb.AppendI64(jobId.Len())
+		sb.Append("\r\n")
+		sb.Append(jobId)
+		sb.Append("\r\n$2\r\nPX\r\n$")
+		sb.AppendI64(ttlLen)
+		sb.Append("\r\n")
+		sb.AppendI64(ttlMs)
+		sb.Append("\r\n$2\r\nNX\r\n")
+		sb.Build()
 	}
 
 	/// Encodes a RESP2 `HSET` + `ZADD` wire payload for enqueuing a job.
 	pub fun BuildEnqueueWireCommand(self, job: Job) -> String {
-		let hset = redis.EncodeCommand(["HSET", self.KeyJobsHash(), job.id, JobFieldEncode(job)])
-		let zadd = if job.state == .Scheduled {
-			redis.EncodeCommand(["ZADD", self.KeyScheduledZset(), job.runAtMs.ToString(), job.id])
+		let pfx = self.cfg.keyPrefix
+		let stateStr = job.state.ToString()
+		let encodedLen = JobEncodedByteLen(job, stateStr)
+		let jobsKeyLen = pfx.Len() + 5
+		let isSched = job.state == .Scheduled
+		let zKeyLen = if isSched {
+			pfx.Len() + 10
 		} else {
-			// Negative priority score so ZRANGE ascending pops highest priority first.
-			redis.EncodeCommand(["ZADD", self.KeyQueueZset(job.queue), (-job.priority).ToString(), job.id])
+			pfx.Len() + 3 + job.queue.Len()
 		}
-		hset + zadd
+		let scoreVal = if isSched { job.runAtMs } else { -job.priority }
+		let scoreLen = I64DecimalLen(scoreVal)
+		let cap = 96 + jobsKeyLen + job.id.Len() * 2 + encodedLen + zKeyLen + scoreLen
+		if cap <= 1024 {
+			var buf = Array[U8, 1024].Zero()
+			let pfxBs = pfx.Bytes()
+			let idBs = job.id.Bytes()
+			var p = CopyBytesToWireBuf(var buf, 0, b"*4\r\n$4\r\nHSET\r\n$")
+			p = PutI64ToWireBuf(var buf, p, jobsKeyLen)
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n")
+			p = CopyBytesToWireBuf(var buf, p, pfxBs)
+			p = CopyBytesToWireBuf(var buf, p, b":jobs\r\n$")
+			p = PutI64ToWireBuf(var buf, p, idBs.Len())
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n")
+			p = CopyBytesToWireBuf(var buf, p, idBs)
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n$")
+			p = PutI64ToWireBuf(var buf, p, encodedLen)
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n")
+			p = WriteJobFieldsToWireBuf(var buf, p, job, stateStr)
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n*4\r\n$4\r\nZADD\r\n$")
+			p = PutI64ToWireBuf(var buf, p, zKeyLen)
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n")
+			p = CopyBytesToWireBuf(var buf, p, pfxBs)
+			if isSched {
+				p = CopyBytesToWireBuf(var buf, p, b":scheduled\r\n$")
+			} else {
+				p = CopyBytesToWireBuf(var buf, p, b":q:")
+				p = CopyBytesToWireBuf(var buf, p, job.queue.Bytes())
+				p = CopyBytesToWireBuf(var buf, p, b"\r\n$")
+			}
+			p = PutI64ToWireBuf(var buf, p, scoreLen)
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n")
+			p = PutI64ToWireBuf(var buf, p, scoreVal)
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n$")
+			p = PutI64ToWireBuf(var buf, p, idBs.Len())
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n")
+			p = CopyBytesToWireBuf(var buf, p, idBs)
+			p = CopyBytesToWireBuf(var buf, p, b"\r\n")
+			return String.FromBytes(buf.AsSlice()[0..p])
+		}
+		let sb = StringBuilder.WithCapacity(cap)
+
+		// HSET <prefix>:jobs <id> <encodedJob>
+		sb.Append("*4\r\n$4\r\nHSET\r\n$")
+		sb.AppendI64(jobsKeyLen)
+		sb.Append("\r\n")
+		sb.Append(pfx)
+		sb.Append(":jobs\r\n$")
+		sb.AppendI64(job.id.Len())
+		sb.Append("\r\n")
+		sb.Append(job.id)
+		sb.Append("\r\n$")
+		sb.AppendI64(encodedLen)
+		sb.Append("\r\n")
+		WriteJobFieldsToBuilder(sb, job, stateStr)
+		sb.Append("\r\n")
+
+		// ZADD <zsetKey> <score> <id>
+		sb.Append("*4\r\n$4\r\nZADD\r\n$")
+		sb.AppendI64(zKeyLen)
+		sb.Append("\r\n")
+		sb.Append(pfx)
+		if isSched {
+			sb.Append(":scheduled\r\n$")
+		} else {
+			sb.Append(":q:")
+			sb.Append(job.queue)
+			sb.Append("\r\n$")
+		}
+		sb.AppendI64(scoreLen)
+		sb.Append("\r\n")
+		sb.AppendI64(scoreVal)
+		sb.Append("\r\n$")
+		sb.AppendI64(job.id.Len())
+		sb.Append("\r\n")
+		sb.Append(job.id)
+		sb.Append("\r\n")
+		sb.Build()
 	}
 }
 

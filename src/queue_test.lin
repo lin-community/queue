@@ -754,3 +754,144 @@ fun TestMemoryBrokerLeaseRedeliveryBackpressureAndDoubleAckGuards(t: ^testing.Te
 		.Err(e) => t.Equal(e.kind.ToString(), "InvalidJob", "Nack on dead job rejected")
 	}
 }
+
+@Test
+fun TestWireParityFieldCodecLargePayloadsAndPrometheusEscaping(t: ^testing.Test) {
+	let mockExec = MockRedisExec.New()
+	let rb = RedisBroker.New(RedisBrokerConfig{ keyPrefix: "benchq" }, mockExec)
+
+	// 1. Exact byte-for-byte RESP2 parity for BuildDedupWireCommand & BuildEnqueueWireCommand
+	let dedupActual = rb.BuildDedupWireCommand("ord:99", "job-7", 45000)
+	let dedupExpected = redis.EncodeCommand(["SET", "benchq:uniq:ord:99", "job-7", "PX", "45000", "NX"])
+	t.Equal(dedupActual, dedupExpected, "BuildDedupWireCommand exact RESP2 parity")
+
+	let pendingJob = Job{
+		id: "j-neg"
+		queue: "emails"
+		kind: "send"
+		payload: #"{"a":1}"#
+		priority: -7
+		state: .Pending
+		attempts: 1
+		maxAttempts: 5
+		runAtMs: 0
+		uniqueKey: "u-1"
+		uniqueTtlMs: 60000
+		createdAtMs: 1700000000000
+		updatedAtMs: 1700000000123
+		lastError: "none"
+	}
+	let pendActual = rb.BuildEnqueueWireCommand(pendingJob)
+	let pendExpected = redis.EncodeCommand(["HSET", "benchq:jobs", pendingJob.id, JobFieldEncode(pendingJob)]) + redis.EncodeCommand(["ZADD", "benchq:q:emails", "7", pendingJob.id])
+	t.Equal(pendActual, pendExpected, "BuildEnqueueWireCommand pending exact RESP2 parity")
+
+	let schedJob = Job{
+		id: "j-sched"
+		queue: "default"
+		kind: "later"
+		payload: "p".Repeat(1500)
+		priority: 12
+		state: .Scheduled
+		attempts: 0
+		maxAttempts: 3
+		runAtMs: 1700000999000
+		createdAtMs: 1700000000000
+		updatedAtMs: 1700000000000
+	}
+	let schedActual = rb.BuildEnqueueWireCommand(schedJob)
+	let schedExpected = redis.EncodeCommand(["HSET", "benchq:jobs", schedJob.id, JobFieldEncode(schedJob)]) + redis.EncodeCommand(["ZADD", "benchq:scheduled", "1700000999000", schedJob.id])
+	t.Equal(schedActual, schedExpected, "BuildEnqueueWireCommand scheduled + >1024B fallback parity")
+
+	// 2. JobFieldEncode / JobFieldDecode round-trip (negative priority, large payload, malformed rejection)
+	match JobFieldDecode(JobFieldEncode(pendingJob)) {
+		.Some(dec) => {
+			t.Equal(dec.id, pendingJob.id)
+			t.Equal(dec.priority, -7)
+			t.Equal(dec.attempts, 1)
+			t.Equal(dec.uniqueKey, "u-1")
+			t.Equal(dec.lastError, "none")
+		}
+		.None => t.Fail("JobFieldDecode failed on pendingJob")
+	}
+	match JobFieldDecode(JobFieldEncode(schedJob)) {
+		.Some(dec) => {
+			t.Equal(dec.payload.Len(), 1500)
+			t.Equal(dec.state.ToString(), "scheduled")
+			t.Equal(dec.runAtMs, 1700000999000)
+		}
+		.None => t.Fail("JobFieldDecode failed on large schedJob")
+	}
+	match JobFieldDecode("bad:data") {
+		.Some(_) => t.Fail("malformed JobFieldDecode must return None")
+		.None => {}
+	}
+
+	// 3. ParseJobState case-insensitivity and whitespace trim
+	t.Equal(ParseJobState("  RUNNING\t").ToString(), "running")
+	t.Equal(ParseJobState("ReTrYiNg").ToString(), "retrying")
+	t.Equal(ParseJobState("DEAD").ToString(), "dead")
+	t.Equal(ParseJobState("Cancelled").ToString(), "cancelled")
+	t.Equal(ParseJobState("unknown").ToString(), "pending")
+
+	// 4. Prometheus escaping (stack fast path & >2048B StringBuilder fallback)
+	let escMap: Map[String, I64] = [:]
+	escMap.Set(#"q"a\b\#nc"#, 4)
+	let stSmall = QueueStats{ enqueued: 10; pending: 4; perQueuePending: escMap }
+	let promSmall = stSmall.FormatPrometheus("  svc  ")
+	t.Assert(promSmall.Contains(#"svc_queue_pending{queue="q\"a\\b\nc"} 4"#), "Prometheus escaped label fast path")
+
+	let bigMap: Map[String, I64] = [:]
+	var qi: I64 = 0
+	for qi < 40 {
+		bigMap.Set("tenant_queue_long_name_" + qi.ToString(), qi)
+		qi += 1
+	}
+	let stBig = QueueStats{ enqueued: 99; perQueuePending: bigMap }
+	let promBig = stBig.FormatPrometheus("large_prefix")
+	t.Assert(promBig.Len() > 2048, "large Prometheus snapshot exercises StringBuilder fallback")
+	t.Assert(promBig.Contains(#"large_prefix_queue_pending{queue="tenant_queue_long_name_39"} 39"#))
+
+	// 5. MemoryBroker FIFO tie-breaking for equal priorities & explicit ID overwrite safety
+	let mb = MemoryBroker.New()
+	let t0: I64 = 1700000000000
+	_ = mb.Enqueue(
+		Job{
+			id: "fifo-1"
+			queue: "q"
+			kind: "k"
+			priority: 5
+		},
+		t0,
+	)
+	_ = mb.Enqueue(
+		Job{
+			id: "fifo-2"
+			queue: "q"
+			kind: "k"
+			priority: 5
+		},
+		t0,
+	)
+	_ = mb.Enqueue(
+		Job{
+			id: "fifo-1"
+			queue: "q"
+			kind: "k"
+			priority: 5
+			payload: "v2"
+		},
+		t0 + 1,
+	)
+	let qw = [QueueWeight{ queue: "q"; weight: 1 }]
+	match mb.Dequeue(qw, .StrictPriority, t0 + 2) {
+		.Ok(.Some(j)) => t.Equal(j.id, "fifo-2", "stale overwritten entry skipped; FIFO preserved")
+		_ => t.Fail("expected fifo-2")
+	}
+	match mb.Dequeue(qw, .StrictPriority, t0 + 3) {
+		.Ok(.Some(j)) => {
+			t.Equal(j.id, "fifo-1")
+			t.Equal(j.payload, "v2")
+		}
+		_ => t.Fail("expected updated fifo-1")
+	}
+}

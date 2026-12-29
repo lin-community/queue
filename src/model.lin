@@ -28,26 +28,79 @@ def JobState: ToString {
 	}
 }
 
+@Inline
+@NoGC
+fun IsAsciiSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 11u8 || b == 12u8
+}
+
+@NoGC
+fun HasNonWhitespaceBytes(bs: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	let n = bs.Len()
+	for i < n {
+		if !IsAsciiSpace(bs[i]) {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@NoGC
+fun SliceEqLowerLit(bs: Slice[U8], start: I64, end: I64, lit: Slice[U8]) -> Bool {
+	let n = end - start
+	if n != lit.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		var c = bs[start + i]
+		if c >= b'A' && c <= b'Z' {
+			c = c + 32u8
+		}
+		if c != lit[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
 /// Parses a lowercase job state string.
 pub fun ParseJobState(s: String) -> JobState {
-	let low = s.Trim().ToAsciiLower()
-	if low == "scheduled" {
-		return .Scheduled
+	let bs = s.Bytes()
+	var start: I64 = 0
+	var end = bs.Len()
+	for start < end && IsAsciiSpace(bs[start]) {
+		start += 1
 	}
-	if low == "running" {
-		return .Running
+	for end > start && IsAsciiSpace(bs[end - 1]) {
+		end -= 1
 	}
-	if low == "completed" {
-		return .Completed
-	}
-	if low == "retrying" {
-		return .Retrying
-	}
-	if low == "dead" {
-		return .Dead
-	}
-	if low == "cancelled" {
-		return .Cancelled
+	let n = end - start
+	if n == 9 {
+		if SliceEqLowerLit(bs, start, end, b"scheduled") {
+			return .Scheduled
+		}
+		if SliceEqLowerLit(bs, start, end, b"completed") {
+			return .Completed
+		}
+		if SliceEqLowerLit(bs, start, end, b"cancelled") {
+			return .Cancelled
+		}
+	} else if n == 7 {
+		if SliceEqLowerLit(bs, start, end, b"running") {
+			return .Running
+		}
+	} else if n == 8 {
+		if SliceEqLowerLit(bs, start, end, b"retrying") {
+			return .Retrying
+		}
+	} else if n == 4 {
+		if SliceEqLowerLit(bs, start, end, b"dead") {
+			return .Dead
+		}
 	}
 	.Pending
 }
@@ -158,10 +211,10 @@ def Job {
 
 	/// Validates mandatory job fields.
 	pub fun Validate(self) -> Unit ! JobError {
-		if self.kind.Trim().Len() == 0 {
+		if !HasNonWhitespaceBytes(self.kind.Bytes()) {
 			return .Err(JobError.New(.InvalidJob, "job kind must not be empty"))
 		}
-		if self.queue.Trim().Len() == 0 {
+		if !HasNonWhitespaceBytes(self.queue.Bytes()) {
 			return .Err(JobError.New(.InvalidJob, "job queue must not be empty"))
 		}
 		if self.maxAttempts < 1 {
@@ -185,11 +238,30 @@ pub struct QueueStats {
 	pub perQueuePending: Map[String, I64] = [:]
 }
 
-fun EscapePromLabelValue(s: String) -> String {
-	let sb = StringBuilder.New()
-	var i = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
+@NoGC
+fun NeedsPromEscape(bs: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	let n = bs.Len()
+	for i < n {
+		let b = bs[i]
+		if b == b'\\' || b == b'"' || b == b'\n' {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun AppendEscapedPromLabelValue(sb: StringBuilder, s: String) {
+	let bs = s.Bytes()
+	if !NeedsPromEscape(bs) {
+		sb.Append(s)
+		return
+	}
+	var i: I64 = 0
+	let n = bs.Len()
+	for i < n {
+		let b = bs[i]
 		if b == b'\\' {
 			sb.Append(#"\\"#)
 		} else if b == b'"' {
@@ -201,82 +273,118 @@ fun EscapePromLabelValue(s: String) -> String {
 		}
 		i += 1
 	}
-	sb.Build()
+}
+
+@Inline
+fun AppendPromMetric(sb: StringBuilder, pfx: String, helpPart: String, typePart: String, valPart: String, val: I64) {
+	sb.Append("# HELP ")
+	sb.Append(pfx)
+	sb.Append(helpPart)
+	sb.Append(pfx)
+	sb.Append(typePart)
+	sb.Append(pfx)
+	sb.Append(valPart)
+	sb.AppendI64(val)
+	sb.AppendByte(b'\n')
 }
 
 def QueueStats {
 	/// Formats this snapshot in Prometheus text exposition format (`0.0.4`).
 	pub fun FormatPrometheus(self, prefix: String) -> String {
-		let pfx = if prefix.Trim().Len() > 0 {
+		let pfx = if HasNonWhitespaceBytes(prefix.Bytes()) {
 			prefix.Trim()
 		} else {
 			"jobq"
 		}
-		let sb = StringBuilder.New()
+		let pqLen = self.perQueuePending.Len()
+		let estCap = 1280 + pfx.Len() * 27 + pqLen * (pfx.Len() + 48)
+		let sb = StringBuilder.WithCapacity(estCap)
+		AppendPromMetric(
+			sb,
+			pfx,
+			"_jobs_enqueued_total Total jobs enqueued\n# TYPE ",
+			"_jobs_enqueued_total counter\n",
+			"_jobs_enqueued_total ",
+			self.enqueued,
+		)
+		AppendPromMetric(
+			sb,
+			pfx,
+			"_jobs_completed_total Total jobs completed successfully\n# TYPE ",
+			"_jobs_completed_total counter\n",
+			"_jobs_completed_total ",
+			self.completed,
+		)
+		AppendPromMetric(
+			sb,
+			pfx,
+			"_jobs_retried_total Total job retry transitions\n# TYPE ",
+			"_jobs_retried_total counter\n",
+			"_jobs_retried_total ",
+			self.retried,
+		)
+		AppendPromMetric(
+			sb,
+			pfx,
+			"_jobs_dead_lettered_total Total jobs moved to DLQ\n# TYPE ",
+			"_jobs_dead_lettered_total counter\n",
+			"_jobs_dead_lettered_total ",
+			self.deadLettered,
+		)
+		AppendPromMetric(
+			sb,
+			pfx,
+			"_jobs_deduplicated_total Total duplicate jobs rejected by UniqueKey TTL lock\n# TYPE ",
+			"_jobs_deduplicated_total counter\n",
+			"_jobs_deduplicated_total ",
+			self.deduplicated,
+		)
+		AppendPromMetric(
+			sb,
+			pfx,
+			"_jobs_pending Current number of ready pending jobs\n# TYPE ",
+			"_jobs_pending gauge\n",
+			"_jobs_pending ",
+			self.pending,
+		)
+		AppendPromMetric(
+			sb,
+			pfx,
+			"_jobs_scheduled Current number of delayed/retrying scheduled jobs\n# TYPE ",
+			"_jobs_scheduled gauge\n",
+			"_jobs_scheduled ",
+			self.scheduled,
+		)
+		AppendPromMetric(
+			sb,
+			pfx,
+			"_jobs_running Current number of in-flight running jobs\n# TYPE ",
+			"_jobs_running gauge\n",
+			"_jobs_running ",
+			self.running,
+		)
+		AppendPromMetric(
+			sb,
+			pfx,
+			"_jobs_dlq Current number of jobs in the dead letter queue\n# TYPE ",
+			"_jobs_dlq gauge\n",
+			"_jobs_dlq ",
+			self.dead,
+		)
 
-		sb.Append("# HELP " + pfx + "_jobs_enqueued_total Total jobs enqueued\n")
-		sb.Append("# TYPE " + pfx + "_jobs_enqueued_total counter\n")
-		sb.Append(pfx + "_jobs_enqueued_total ")
-		sb.AppendI64(self.enqueued)
-		sb.AppendByte(b'\n')
-
-		sb.Append("# HELP " + pfx + "_jobs_completed_total Total jobs completed successfully\n")
-		sb.Append("# TYPE " + pfx + "_jobs_completed_total counter\n")
-		sb.Append(pfx + "_jobs_completed_total ")
-		sb.AppendI64(self.completed)
-		sb.AppendByte(b'\n')
-
-		sb.Append("# HELP " + pfx + "_jobs_retried_total Total job retry transitions\n")
-		sb.Append("# TYPE " + pfx + "_jobs_retried_total counter\n")
-		sb.Append(pfx + "_jobs_retried_total ")
-		sb.AppendI64(self.retried)
-		sb.AppendByte(b'\n')
-
-		sb.Append("# HELP " + pfx + "_jobs_dead_lettered_total Total jobs moved to DLQ\n")
-		sb.Append("# TYPE " + pfx + "_jobs_dead_lettered_total counter\n")
-		sb.Append(pfx + "_jobs_dead_lettered_total ")
-		sb.AppendI64(self.deadLettered)
-		sb.AppendByte(b'\n')
-
-		sb.Append("# HELP " + pfx + "_jobs_deduplicated_total Total duplicate jobs rejected by UniqueKey TTL lock\n")
-		sb.Append("# TYPE " + pfx + "_jobs_deduplicated_total counter\n")
-		sb.Append(pfx + "_jobs_deduplicated_total ")
-		sb.AppendI64(self.deduplicated)
-		sb.AppendByte(b'\n')
-
-		sb.Append("# HELP " + pfx + "_jobs_pending Current number of ready pending jobs\n")
-		sb.Append("# TYPE " + pfx + "_jobs_pending gauge\n")
-		sb.Append(pfx + "_jobs_pending ")
-		sb.AppendI64(self.pending)
-		sb.AppendByte(b'\n')
-
-		sb.Append("# HELP " + pfx + "_jobs_scheduled Current number of delayed/retrying scheduled jobs\n")
-		sb.Append("# TYPE " + pfx + "_jobs_scheduled gauge\n")
-		sb.Append(pfx + "_jobs_scheduled ")
-		sb.AppendI64(self.scheduled)
-		sb.AppendByte(b'\n')
-
-		sb.Append("# HELP " + pfx + "_jobs_running Current number of in-flight running jobs\n")
-		sb.Append("# TYPE " + pfx + "_jobs_running gauge\n")
-		sb.Append(pfx + "_jobs_running ")
-		sb.AppendI64(self.running)
-		sb.AppendByte(b'\n')
-
-		sb.Append("# HELP " + pfx + "_jobs_dlq Current number of jobs in the dead letter queue\n")
-		sb.Append("# TYPE " + pfx + "_jobs_dlq gauge\n")
-		sb.Append(pfx + "_jobs_dlq ")
-		sb.AppendI64(self.dead)
-		sb.AppendByte(b'\n')
-
-		if self.perQueuePending.Len() > 0 {
-			sb.Append("# HELP " + pfx + "_queue_pending Pending jobs per queue\n")
-			sb.Append("# TYPE " + pfx + "_queue_pending gauge\n")
-			for qName in self.perQueuePending.Keys() {
-				if let .Some(cnt) = self.perQueuePending.Get(qName) {
-					sb.Append(pfx + "_queue_pending{queue=\"" + EscapePromLabelValue(qName) + "\"} ")
-					sb.AppendI64(cnt)
-					sb.AppendByte(b'\n')
-				}
+		if pqLen > 0 {
+			sb.Append("# HELP ")
+			sb.Append(pfx)
+			sb.Append("_queue_pending Pending jobs per queue\n# TYPE ")
+			sb.Append(pfx)
+			sb.Append("_queue_pending gauge\n")
+			for qName, cnt in self.perQueuePending {
+				sb.Append(pfx)
+				sb.Append(#"_queue_pending{queue=""#)
+				AppendEscapedPromLabelValue(sb, qName)
+				sb.Append(#""} "#)
+				sb.AppendI64(cnt)
+				sb.AppendByte(b'\n')
 			}
 		}
 

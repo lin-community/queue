@@ -19,18 +19,27 @@ struct SqlBrokerMeta {
 	deduplicated: I64
 }
 
-fun ValidateTablePrefix(pfx: String) -> String {
-	if pfx.Len() == 0 {
-		return "jobq_"
+@NoGC
+fun IsValidTablePrefixBytes(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	if n == 0 {
+		return false
 	}
-	var i = 0
-	for i < pfx.Len() {
-		let b = pfx.ByteAt(i)
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
 		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
 		if !ok {
-			return "jobq_"
+			return false
 		}
 		i += 1
+	}
+	true
+}
+
+fun ValidateTablePrefix(pfx: String) -> String {
+	if !IsValidTablePrefixBytes(pfx.Bytes()) {
+		return "jobq_"
 	}
 	pfx
 }
@@ -69,7 +78,23 @@ def SqlBroker {
 
 	fun Placeholder(self, idx: I64) -> String {
 		match self.database.Dialect() {
-			.Postgres => "$" + idx.ToString()
+			.Postgres => match idx {
+				1 => "$1"
+				2 => "$2"
+				3 => "$3"
+				4 => "$4"
+				5 => "$5"
+				6 => "$6"
+				7 => "$7"
+				8 => "$8"
+				9 => "$9"
+				10 => "$10"
+				11 => "$11"
+				12 => "$12"
+				13 => "$13"
+				14 => "$14"
+				_ => "$" + idx.ToString()
+			}
 			_ => "?"
 		}
 	}
