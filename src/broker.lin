@@ -24,6 +24,8 @@ struct MemoryBrokerState {
 	scheduledIds: List[String]
 	dlqIds: List[String]
 	uniqueLocks: Map[String, I64]
+	runningLeases: Map[String, I64]
+	leaseTimeoutMs: I64
 	nextSeq: I64
 	weightedCursor: I64
 	enqueued: I64
@@ -104,10 +106,20 @@ def MemoryBroker {
 
 	/// Creates a `MemoryBroker` with an explicit pending/scheduled capacity bound.
 	pub fun WithMaxQueueSize(maxQueueSize: I64) -> MemoryBroker {
+		MemoryBroker.WithLeaseTimeout(maxQueueSize, 0)
+	}
+
+	/// Creates a `MemoryBroker` with explicit capacity bound and visibility lease timeout (`leaseTimeoutMs > 0` enables automatic lease expiration redelivery).
+	pub fun WithLeaseTimeout(maxQueueSize: I64, leaseTimeoutMs: I64) -> MemoryBroker {
 		let cap = if maxQueueSize > 0 {
 			maxQueueSize
 		} else {
 			1000000
+		}
+		let lease = if leaseTimeoutMs > 0 {
+			leaseTimeoutMs
+		} else {
+			0
 		}
 		MemoryBroker{
 			lock: sync.RwLock[MemoryBrokerState].New(MemoryBrokerState{
@@ -116,6 +128,8 @@ def MemoryBroker {
 				scheduledIds: []
 				dlqIds: []
 				uniqueLocks: [:]
+				runningLeases: [:]
+				leaseTimeoutMs: lease
 				nextSeq: 0
 				weightedCursor: 0
 				enqueued: 0
@@ -127,6 +141,90 @@ def MemoryBroker {
 			})
 		}
 	}
+
+	/// Updates the visibility lease timeout in milliseconds (`<= 0` disables automatic lease expiration).
+	pub fun SetLeaseTimeoutMs(self, leaseTimeoutMs: I64) {
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		g.Get().leaseTimeoutMs = if leaseTimeoutMs > 0 {
+			leaseTimeoutMs
+		} else {
+			0
+		}
+	}
+
+	/// Extends the active lease of a currently `.Running` job by `extendMs` from `nowMs`.
+	pub fun RenewLease(self, jobId: String, extendMs: I64, nowMs: I64) -> Unit ! JobError {
+		if extendMs <= 0 {
+			return .Err(JobError.New(.InvalidConfig, "lease extension must be > 0"))
+		}
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		match st.jobs.Get(jobId) {
+			.Some(j) => {
+				if j.state != .Running {
+					return .Err(JobError.New(.InvalidJob, "cannot renew lease for non-running job: " + jobId))
+				}
+				st.runningLeases.Set(jobId, nowMs + extendMs)
+				.Ok(.())
+			}
+			.None => .Err(JobError.New(.NotFound, "job not found: " + jobId))
+		}
+	}
+
+	/// Reclaims all `.Running` jobs whose visibility lease has expired (`expiresAtMs <= nowMs`),
+	/// redelivering them as `.Pending` when `attempts < maxAttempts` or transitioning them to DLQ (`.Dead`).
+	pub fun ReclaimExpiredLeases(self, nowMs: I64) -> I64 ! JobError {
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		.Ok(ReclaimExpiredLeasesLocked(g.Get(), nowMs))
+	}
+}
+
+fun ReclaimExpiredLeasesLocked(st: ^MemoryBrokerState, nowMs: I64) -> I64 {
+	if st.runningLeases.Len() == 0 {
+		return 0
+	}
+	let expiredIds: List[String] = []
+	for id in st.runningLeases.Keys() {
+		if let .Some(expMs) = st.runningLeases.Get(id) {
+			if expMs <= nowMs {
+				expiredIds.Push(id)
+			}
+		}
+	}
+	var reclaimed: I64 = 0
+	for id in expiredIds {
+		_ = st.runningLeases.Delete(id)
+		if let .Some(j) = st.jobs.Get(id) {
+			if j.state == .Running {
+				var updated = j
+				updated.updatedAtMs = nowMs
+				if updated.attempts < updated.maxAttempts {
+					updated.state = .Pending
+					updated.lastError = "lease expired; redelivered"
+					st.jobs.Set(id, updated)
+					st.readyOrder.Push(id)
+					st.retried = st.retried + 1
+				} else {
+					updated.state = .Dead
+					updated.lastError = "lease expired; max attempts reached"
+					st.jobs.Set(id, updated)
+					st.dlqIds.Push(id)
+					st.deadLettered = st.deadLettered + 1
+				}
+				reclaimed += 1
+			}
+		}
+	}
+	reclaimed
 }
 
 fun PickBestPendingInQueue(st: ^MemoryBrokerState, queueName: String) -> ?String {
@@ -207,6 +305,9 @@ def MemoryBroker: JobBroker {
 			g.Unlock()
 		}
 		let st = g.Get()
+		if st.leaseTimeoutMs > 0 {
+			_ = ReclaimExpiredLeasesLocked(st, nowMs)
+		}
 		let remaining: List[String] = []
 		var promoted: I64 = 0
 		for id in st.scheduledIds {
@@ -236,6 +337,11 @@ def MemoryBroker: JobBroker {
 			g.Unlock()
 		}
 		let st = g.Get()
+
+		// Auto-reclaim expired running leases before dequeueing when leaseTimeoutMs > 0.
+		if st.leaseTimeoutMs > 0 {
+			_ = ReclaimExpiredLeasesLocked(st, nowMs)
+		}
 
 		// Auto-promote due delayed jobs before dequeueing.
 		if st.scheduledIds.Len() > 0 {
@@ -302,6 +408,9 @@ def MemoryBroker: JobBroker {
 				running.attempts = running.attempts + 1
 				running.updatedAtMs = nowMs
 				st.jobs.Set(chosenId, running)
+				if st.leaseTimeoutMs > 0 {
+					st.runningLeases.Set(chosenId, nowMs + st.leaseTimeoutMs)
+				}
 				.Ok(.Some(running))
 			}
 			.None => .Ok(.None)
@@ -316,6 +425,10 @@ def MemoryBroker: JobBroker {
 		let st = g.Get()
 		match st.jobs.Get(jobId) {
 			.Some(j) => {
+				if j.state != .Running {
+					return .Err(JobError.New(.InvalidJob, "cannot ack job '" + jobId + "' in state " + j.state.ToString()))
+				}
+				_ = st.runningLeases.Delete(jobId)
 				var done = j
 				done.state = .Completed
 				done.updatedAtMs = nowMs
@@ -335,6 +448,10 @@ def MemoryBroker: JobBroker {
 		let st = g.Get()
 		match st.jobs.Get(jobId) {
 			.Some(j) => {
+				if j.state != .Running {
+					return .Err(JobError.New(.InvalidJob, "cannot nack job '" + jobId + "' in state " + j.state.ToString()))
+				}
+				_ = st.runningLeases.Delete(jobId)
 				var updated = j
 				updated.lastError = errMsg
 				updated.updatedAtMs = nowMs
@@ -390,6 +507,9 @@ def MemoryBroker: JobBroker {
 		}
 		if !inDlq {
 			return .Err(JobError.New(.NotFound, "job not in DLQ: " + jobId))
+		}
+		if st.readyOrder.Len() + st.scheduledIds.Len() >= st.maxQueueSize {
+			return .Err(JobError.New(.QueueFull, "broker queue capacity reached; cannot replay DLQ"))
 		}
 		st.dlqIds = RemoveIdFromList(st.dlqIds, jobId)
 		match st.jobs.Get(jobId) {

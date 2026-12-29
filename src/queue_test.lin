@@ -603,3 +603,154 @@ fun TestSqlBrokerProtocolAdapterAndRecurringCronScheduler(t: ^testing.Test) {
 	}
 	t.Equal(firedDup, 0, "repeated tick at same instant does not duplicate")
 }
+
+@Test
+fun TestMemoryBrokerLeaseRedeliveryBackpressureAndDoubleAckGuards(t: ^testing.Test) {
+	let t0: I64 = 1700000000000
+	let broker = MemoryBroker.WithLeaseTimeout(3, 1000)
+	let q = [QueueWeight{ queue: "default"; weight: 1 }]
+
+	// 1. Bounded max-queue-depth backpressure cap (capacity = 3).
+	_ = match broker.Enqueue(
+		Job{
+			id: "cap-1"
+			queue: "default"
+			kind: "k"
+			maxAttempts: 2
+		},
+		t0,
+	) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match broker.Enqueue(
+		Job{
+			id: "cap-2"
+			queue: "default"
+			kind: "k"
+			maxAttempts: 2
+		},
+		t0,
+	) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match broker.Enqueue(
+		Job{
+			id: "cap-3"
+			queue: "default"
+			kind: "k"
+			maxAttempts: 2
+		},
+		t0,
+	) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match broker.Enqueue(
+		Job{
+			id: "cap-4"
+			queue: "default"
+			kind: "k"
+			maxAttempts: 2
+		},
+		t0,
+	) {
+		.Ok(_) => t.Fail("4th enqueue must fail with QueueFull")
+		.Err(e) => t.Equal(e.kind.ToString(), "QueueFull", "max-queue-depth cap enforced")
+	}
+
+	// 2. Claim cap-1; before lease expiry it is NOT redelivered.
+	let claimed1 = match broker.Dequeue(q, .StrictPriority, t0) {
+		.Ok(.Some(j)) => j
+		_ => {
+			t.Fail("expected cap-1")
+			return
+		}
+	}
+	t.Equal(claimed1.id, "cap-1")
+	t.Equal(claimed1.attempts, 1)
+
+	// Renew lease at t0 + 800 by +1000ms -> expires at t0 + 1800.
+	match broker.RenewLease("cap-1", 1000, t0 + 800) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("RenewLease failed: " + e.ToString())
+	}
+	let recEarly = match broker.ReclaimExpiredLeases(t0 + 1799) {
+		.Ok(n) => n
+		.Err(_) => -1
+	}
+	t.Equal(recEarly, 0, "renewed lease must not expire early")
+
+	// Drain cap-2 and cap-3 and Ack them; verify double-Ack & Nack-after-Ack are rejected.
+	let c2 = match broker.Dequeue(q, .StrictPriority, t0 + 100) {
+		.Ok(.Some(j)) => j
+		_ => {
+			t.Fail("expected cap-2")
+			return
+		}
+	}
+	let c3 = match broker.Dequeue(q, .StrictPriority, t0 + 100) {
+		.Ok(.Some(j)) => j
+		_ => {
+			t.Fail("expected cap-3")
+			return
+		}
+	}
+	match broker.Ack(c2.id, t0 + 200) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match broker.Ack(c2.id, t0 + 201) {
+		.Ok(_) => t.Fail("double Ack must be rejected")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidJob", "double Ack error kind")
+	}
+	match broker.Nack(c2.id, "late nack", 0, t0 + 202) {
+		.Ok(_) => t.Fail("Nack after Ack must be rejected")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidJob", "Nack after Ack error kind")
+	}
+	match broker.Ack(c3.id, t0 + 200) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 3. At t0 + 1800, cap-1's lease expires -> auto-redelivered on Dequeue with attempts == 2!
+	let redelivered = match broker.Dequeue(q, .StrictPriority, t0 + 1800) {
+		.Ok(.Some(j)) => j
+		_ => {
+			t.Fail("expired lease job must be redelivered")
+			return
+		}
+	}
+	t.Equal(redelivered.id, "cap-1")
+	t.Equal(redelivered.attempts, 2, "redelivered attempt incremented to 2")
+
+	// 4. Second lease expires at t0 + 2800 with attempts == maxAttempts (2) -> transitions directly to DLQ!
+	let recDlq = match broker.ReclaimExpiredLeases(t0 + 2800) {
+		.Ok(n) => n
+		.Err(_) => -1
+	}
+	t.Equal(recDlq, 1, "exhausted lease reclaimed into DLQ")
+	let dlq: List[Job] = match broker.InspectDlq(10) {
+		.Ok(l) => l
+		.Err(_) => []
+	}
+	t.Equal(dlq.Len(), 1, "expired max-attempts job moved to DLQ")
+	t.Equal(dlq[0].id, "cap-1")
+	t.Equal(dlq[0].state.ToString(), "dead")
+
+	// Double Nack on dead job rejected.
+	match broker.Nack("cap-1", "dup", 0, t0 + 2801) {
+		.Ok(_) => t.Fail("Nack on dead job must be rejected")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidJob", "Nack on dead job rejected")
+	}
+}

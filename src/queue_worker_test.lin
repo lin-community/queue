@@ -166,3 +166,150 @@ fun TestLiveConcurrentWorkerPoolIsolationRetryDlqAndGracefulShutdown(t: ^testing
 	t.Equal(finalStats.dead, 2, "poison-1 + unknown-1 isolated into DLQ")
 	t.Equal(finalStats.running, 0, "graceful Shutdown drained all in-flight jobs")
 }
+
+@Test
+fun TestConcurrentRace8CoroutinesEnqueueClaimAckNackDlq(t: ^testing.Test) {
+	let broker = MemoryBroker.WithLeaseTimeout(10000, 5000)
+	let queues: List[QueueWeight] = [
+		QueueWeight{ queue: "fast"; weight: 2 },
+		QueueWeight{ queue: "slow"; weight: 1 },
+	]
+	let baseNow: I64 = 1700000000000
+	let doneCh: Channel[Bool] = Channel[Bool].New(8)
+
+	// 4 producer coroutines (160 unique jobs + 40 duplicate uniqueKey collisions)
+	// + 4 consumer coroutines concurrently claiming, acking, nacking, and driving poison jobs to DLQ!
+	let producersDone = sync.RwLock[I64].New(0)
+	var p: I64 = 0
+	for p < 4 {
+		let pid = p
+		_ = spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 40 {
+				let isPoison = i % 5 == 0
+				let qName = if i % 2 == 0 { "fast" } else { "slow" }
+				let job = Job{
+					id: "p" + pid.ToString() + "-j" + i.ToString()
+					queue: qName
+					kind: if isPoison { "poison" } else { "ok" }
+					priority: i % 4
+					maxAttempts: 2
+					uniqueKey: "uk-" + pid.ToString() + "-" + i.ToString()
+					uniqueTtlMs: 60000
+				}
+				match broker.Enqueue(job, baseNow + i) {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				// Intentional duplicate idempotency-key probe every 4th job.
+				if i % 4 == 0 {
+					match broker.Enqueue(job, baseNow + i + 1) {
+						.Ok(_) => {
+							ok = false
+						}
+						.Err(e) => {
+							if e.kind != .DuplicateJob {
+								ok = false
+							}
+						}
+					}
+				}
+				i += 1
+			}
+			_ = IncrementCounter(producersDone)
+			_ = doneCh <- ok
+		}
+		p += 1
+	}
+
+	// 4 consumer coroutines (total = 8 concurrent coroutines)
+	var c: I64 = 0
+	for c < 4 {
+		let cid = c
+		_ = spawn {
+			var ok = true
+			var tick: I64 = 0
+			for {
+				let now = baseNow + 500 + tick * 2
+				match broker.Dequeue(queues, .WeightedPriority, now) {
+					.Ok(.Some(job)) => {
+						if job.kind == "poison" {
+							match broker.Nack(job.id, "poison fail from c" + cid.ToString(), 0, now + 1) {
+								.Ok(_) => {}
+								.Err(_) => {
+									ok = false
+								}
+							}
+						} else if job.attempts == 1 && job.priority == 3 {
+							// Transient retry once before succeeding on attempt 2.
+							match broker.Nack(job.id, "transient", 0, now + 1) {
+								.Ok(_) => {}
+								.Err(_) => {
+									ok = false
+								}
+							}
+						} else {
+							match broker.Ack(job.id, now + 1) {
+								.Ok(_) => {}
+								.Err(_) => {
+									ok = false
+								}
+							}
+						}
+					}
+					.Ok(.None) => {
+						var pg = producersDone.Read()
+						let pd = *pg.Get()
+						pg.Unlock()
+						let st = match broker.Stats(now) {
+							.Ok(s) => s
+							.Err(_) => QueueStats{}
+						}
+						if pd == 4 && st.pending == 0 && st.scheduled == 0 && st.running == 0 {
+							break
+						}
+						time.SleepMillis(1)
+					}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				tick += 1
+			}
+			_ = doneCh <- ok
+		}
+		c += 1
+	}
+
+	var passed: I64 = 0
+	var r: I64 = 0
+	for r < 8 {
+		if let .Some(ok) = <-doneCh {
+			if ok {
+				passed += 1
+			}
+		}
+		r += 1
+	}
+	t.Equal(passed, 8, "all 8 concurrent queue coroutines must pass without error")
+
+	let st = match broker.Stats(baseNow + 100000) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// 4 producers * 40 = 160 jobs: 1/5 (32) are poison -> DLQ; 4/5 (128) succeed!
+	// 4 producers * 10 = 40 duplicate uniqueKey collisions rejected!
+	t.Equal(st.enqueued, 160, "exact enqueued count")
+	t.Equal(st.deduplicated, 40, "exact deduplicated count")
+	t.Equal(st.completed, 128, "exact completed count")
+	t.Equal(st.dead, 32, "exact DLQ count")
+	t.Equal(st.running, 0, "zero dangling running jobs")
+	t.Equal(st.pending, 0, "zero dangling pending jobs")
+}
