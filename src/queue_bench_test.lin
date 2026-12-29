@@ -1,4 +1,4 @@
-//! Micro-benchmarks for `job-queue` MemoryBroker throughput, Redis RESP2 wire encoding, and Prometheus formatting.
+//! Micro-benchmarks for `queue` MemoryBroker throughput, Redis RESP2 wire encoding, and Prometheus formatting.
 
 @file:When(BuildTarget.IS_TEST)
 

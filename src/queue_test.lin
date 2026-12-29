@@ -1,4 +1,4 @@
-//! Unit tests for `job-queue`: MemoryBroker, RedisBroker, SqlBroker, priority queues,
+//! Unit tests for `queue`: MemoryBroker, RedisBroker, SqlBroker, priority queues,
 //! delayed RunAt, UniqueKey TTL dedup, exponential retry + DLQ, cron recurring scheduler, and Prometheus stats.
 
 @file:When(BuildTarget.IS_TEST)

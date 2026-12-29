@@ -1,4 +1,4 @@
-# job-queue
+# queue
 
 English | [简体中文](README.zh-CN.md)
 
@@ -24,27 +24,27 @@ Pure-Lin background job queue and orchestration engine (`v0.1.0`, `Lin >= 0.22.0
 
 ## Installation
 
-Add `job-queue` to your `lin.toml` (requires `lin = ">=0.22.0"`):
+Add `queue` to your `lin.toml` (requires `lin = ">=0.22.0"`):
 
 ```toml
 [dependencies]
-job_queue = { pkg = "lin-community/job-queue", version = ">=0.1.0" }
+queue = { pkg = "lin-community/queue", version = ">=0.1.0" }
 ```
 
 ## Quick Start
 
 ```lin
-import job_queue
+import queue
 
-let broker = job_queue.MemoryBroker.New()
+let broker = queue.MemoryBroker.New()
 let nowMs: I64 = 1700000000000
 
-let job = job_queue.Job.New("job-1", "critical", "email.send", "{\"to\":\"dev@example.com\"}")
+let job = queue.Job.New("job-1", "critical", "email.send", "{\"to\":\"dev@example.com\"}")
 _ = try broker.Enqueue(job, nowMs)
 
-let queues: List[job_queue.QueueWeight] = [
-	job_queue.QueueWeight{ queue: "critical"; weight: 4 },
-	job_queue.QueueWeight{ queue: "default"; weight: 1 },
+let queues: List[queue.QueueWeight] = [
+	queue.QueueWeight{ queue: "critical"; weight: 4 },
+	queue.QueueWeight{ queue: "default"; weight: 1 },
 ]
 
 match try broker.Dequeue(queues, .StrictPriority, nowMs) {

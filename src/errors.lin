@@ -1,4 +1,4 @@
-//! Error types for `job-queue`.
+//! Error types for `queue`.
 
 /// Categorized error kinds for job queuing, deduplication, cron scheduling, broker IO, and worker execution.
 pub enum JobErrorKind {
