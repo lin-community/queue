@@ -7,7 +7,7 @@ import std.sync
 import std.time
 
 /// Per-job handler signature; returning `.Err(msg)` isolates failure cleanly without crashing the worker.
-pub type JobHandler = (Job) -> Unit ! String
+pub alias JobHandler = (Job) -> Unit ! String
 
 /// Configuration for `WorkerPool`.
 pub struct WorkerPoolConfig {
