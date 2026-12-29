@@ -1,0 +1,154 @@
+//! Sans-IO 5-field cron recurring scheduler for `!BuildTarget.HAS_THREADS` targets (`wasm32-wasi`).
+
+@file:When(!BuildTarget.HAS_THREADS)
+
+import std.strings
+import std.sync
+
+/// Recurring cron job specification registered with `RecurringScheduler`.
+pub struct RecurringJobSpec {
+	pub name: String
+	pub cronExpr: String
+	pub queue: String = "default"
+	pub kind: String
+	pub payload: String = ""
+	pub priority: I64 = 0
+	pub maxAttempts: I64 = 3
+	pub uniqueTtlMs: I64 = 60000
+}
+
+struct RegisteredCronJob {
+	spec: RecurringJobSpec
+	stepSec: I64
+	nextRunSec: I64
+}
+
+fun ParsePositiveInt(s: String) -> ?I64 {
+	if s.Len() == 0 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if acc <= 0 {
+		return .None
+	}
+	.Some(acc)
+}
+
+fun ParseWasiCronIntervalSec(expr: String) -> I64 ! JobError {
+	let parts = expr.Trim().Split(" ")
+	let fields: List[String] = []
+	for p in parts {
+		let t = p.Trim()
+		if t.Len() > 0 {
+			fields.Push(t)
+		}
+	}
+	if fields.Len() != 5 && fields.Len() != 6 {
+		return .Err(JobError.New(.InvalidCron, "expected 5 or 6 cron fields: " + expr))
+	}
+	let first = fields[0]
+	if first.StartsWith("*/") {
+		match ParsePositiveInt(first.Slice(2, first.Len())) {
+			.Some(step) => return .Ok(if fields.Len() == 6 { step } else { step * 60 })
+			.None => return .Err(JobError.New(.InvalidCron, "invalid cron step: " + first))
+		}
+	}
+	.Ok(if fields.Len() == 6 { 1 } else { 60 })
+}
+
+/// Deterministic recurring job scheduler for single-threaded WASI environments.
+pub struct RecurringScheduler {
+	lock: sync.RwLock[List[RegisteredCronJob]]
+}
+
+def RecurringScheduler {
+	pub fun New() -> RecurringScheduler {
+		RecurringScheduler{ lock: sync.RwLock[List[RegisteredCronJob]].New([]) }
+	}
+
+	pub fun Register(self, spec: RecurringJobSpec, nowSec: I64) -> I64 ! JobError {
+		if spec.name.Len() == 0 || spec.kind.Len() == 0 {
+			return .Err(JobError.New(.InvalidConfig, "recurring job name and kind must be non-empty"))
+		}
+		let step = try ParseWasiCronIntervalSec(spec.cronExpr)
+		let nextSec = (nowSec / step + 1) * step
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		g.Get().Push(RegisteredCronJob{ spec: spec; stepSec: step; nextRunSec: nextSec })
+		.Ok(nextSec)
+	}
+
+	pub fun Count(self) -> I64 {
+		var g = self.lock.Read()
+		defer {
+			g.Unlock()
+		}
+		g.Get().Len()
+	}
+
+	pub fun Tick(self, broker: dyn JobBroker, nowMs: I64) -> I64 ! JobError {
+		let nowSec = nowMs / 1000
+		var enqueued: I64 = 0
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let entries = *g.Get()
+		var i = 0
+		for i < entries.Len() {
+			var entry = entries[i]
+			if entry.nextRunSec <= nowSec {
+				let dueSec = entry.nextRunSec
+				let job = Job{
+					id: ""
+					queue: if entry.spec.queue.Len() > 0 {
+						entry.spec.queue
+					} else {
+						"default"
+					}
+					kind: entry.spec.kind
+					payload: entry.spec.payload
+					priority: entry.spec.priority
+					state: .Pending
+					attempts: 0
+					maxAttempts: entry.spec.maxAttempts
+					runAtMs: nowMs
+					uniqueKey: "cron:" + entry.spec.name + ":" + dueSec.ToString()
+					uniqueTtlMs: if entry.spec.uniqueTtlMs > 0 {
+						entry.spec.uniqueTtlMs
+					} else {
+						60000
+					}
+					createdAtMs: nowMs
+					updatedAtMs: nowMs
+					lastError: ""
+				}
+				match broker.Enqueue(job, nowMs) {
+					.Ok(_) => {
+						enqueued += 1
+					}
+					.Err(e) => {
+						if e.kind != .DuplicateJob {
+							return .Err(e)
+						}
+					}
+				}
+				entry.nextRunSec = (nowSec / entry.stepSec + 1) * entry.stepSec
+				entries[i] = entry
+			}
+			i += 1
+		}
+		.Ok(enqueued)
+	}
+}

@@ -1,0 +1,199 @@
+//! Bounded concurrent `WorkerPool` with per-job error isolation and graceful `Shutdown()` drain (`HAS_THREADS`).
+
+@file:When(BuildTarget.HAS_THREADS)
+
+import std.rand
+import std.sync
+import std.time
+
+/// Per-job handler signature; returning `.Err(msg)` isolates failure cleanly without crashing the worker.
+pub type JobHandler = (Job) -> Unit ! String
+
+/// Configuration for `WorkerPool`.
+pub struct WorkerPoolConfig {
+	pub concurrency: I64 = 4
+	pub queues: List[QueueWeight] = [QueueWeight{ queue: "default"; weight: 1 }]
+	pub mode: QueueScheduleMode = .WeightedPriority
+	pub pollIntervalMs: I64 = 10
+	pub retry: RetryConfig = RetryConfig.Default()
+}
+
+struct WorkerRuntimeState {
+	started: Bool
+	stopping: Bool
+	processedCount: I64
+	failedCount: I64
+}
+
+/// Bounded concurrent worker pool pulling jobs from any `JobBroker`, isolating per-job errors,
+/// applying exponential backoff retries, ticking optional `RecurringScheduler`, and draining cleanly on `Shutdown()`.
+pub struct WorkerPool {
+	cfg: WorkerPoolConfig
+	broker: dyn JobBroker
+	handlersLock: sync.RwLock[Map[String, JobHandler]]
+	recurring: ?RecurringScheduler
+	stateLock: sync.RwLock[WorkerRuntimeState]
+	wg: sync.WaitGroup
+}
+
+def WorkerPool {
+	/// Constructs a validated `WorkerPool`.
+	pub fun New(cfg: WorkerPoolConfig, broker: dyn JobBroker, recurring: ?RecurringScheduler) -> WorkerPool ! JobError {
+		if cfg.concurrency < 1 || cfg.concurrency > 256 {
+			return .Err(JobError.New(.InvalidConfig, "worker concurrency must be in 1..=256"))
+		}
+		if cfg.queues.Len() == 0 {
+			return .Err(JobError.New(.InvalidConfig, "worker pool requires at least one queue"))
+		}
+		let handlers: Map[String, JobHandler] = [:]
+		.Ok(WorkerPool{
+			cfg: cfg
+			broker: broker
+			handlersLock: sync.RwLock[Map[String, JobHandler]].New(handlers)
+			recurring: recurring
+			stateLock: sync.RwLock[WorkerRuntimeState].New(WorkerRuntimeState{
+				started: false
+				stopping: false
+				processedCount: 0
+				failedCount: 0
+			})
+			wg: sync.WaitGroup.New()
+		})
+	}
+
+	/// Registers a named handler for `job.kind`.
+	pub fun RegisterHandler(self, kind: String, handler: JobHandler) {
+		var g = self.handlersLock.Write()
+		defer {
+			g.Unlock()
+		}
+		g.Get().Set(kind, handler)
+	}
+
+	fun LookupHandler(self, kind: String) -> ?JobHandler {
+		var g = self.handlersLock.Read()
+		defer {
+			g.Unlock()
+		}
+		g.Get().Get(kind)
+	}
+
+	fun IsStopping(self) -> Bool {
+		var g = self.stateLock.Read()
+		defer {
+			g.Unlock()
+		}
+		g.Get().stopping
+	}
+
+	/// Executes a single dequeued job with strict error isolation, Ack/Nack, and retry backoff.
+	fun ExecuteJob(self, job: Job, var rng: rand.Rng) {
+		let nowMs = time.SystemTime.Now().UnixMillis()
+		match self.LookupHandler(job.kind) {
+			.None => {
+				_ = self.broker.Nack(job.id, "no handler registered for kind '" + job.kind + "'", 0, nowMs)
+				var g = self.stateLock.Write()
+				g.Get().failedCount = g.Get().failedCount + 1
+				g.Unlock()
+			}
+			.Some(handler) => {
+				match handler(job) {
+					.Ok(_) => {
+						_ = self.broker.Ack(job.id, time.SystemTime.Now().UnixMillis())
+						var g = self.stateLock.Write()
+						g.Get().processedCount = g.Get().processedCount + 1
+						g.Unlock()
+					}
+					.Err(errMsg) => {
+						let delayMs = self.cfg.retry.ComputeDelayMs(job.attempts, var rng)
+						_ = self.broker.Nack(job.id, errMsg, delayMs, time.SystemTime.Now().UnixMillis())
+						var g = self.stateLock.Write()
+						g.Get().failedCount = g.Get().failedCount + 1
+						g.Unlock()
+					}
+				}
+			}
+		}
+	}
+
+	/// Starts `cfg.concurrency` bounded worker coroutines (plus recurring ticker if configured).
+	pub fun Start(self) -> Unit ! JobError {
+		var g = self.stateLock.Write()
+		if g.Get().started {
+			g.Unlock()
+			return .Err(JobError.New(.InvalidConfig, "worker pool already started"))
+		}
+		g.Get().started = true
+		g.Get().stopping = false
+		g.Unlock()
+
+		let pollMs = if self.cfg.pollIntervalMs > 0 {
+			self.cfg.pollIntervalMs
+		} else {
+			10
+		}
+		var wIdx: I64 = 0
+		for wIdx < self.cfg.concurrency {
+			let seed = 0x9E3779B97F4A7C15u64 ^ ((wIdx + 1) as U64)
+			self.wg.Add(1)
+			_ = spawn {
+				defer {
+					self.wg.Done()
+				}
+				var rng = rand.Rng.FromSeed(seed)
+				for {
+					if self.IsStopping() {
+						break
+					}
+					let nowMs = time.SystemTime.Now().UnixMillis()
+					if let .Some(rec) = self.recurring {
+						_ = rec.Tick(self.broker, nowMs)
+					}
+					match self.broker.Dequeue(self.cfg.queues, self.cfg.mode, nowMs) {
+						.Ok(maybeJob) => {
+							match maybeJob {
+								.Some(job) => {
+									self.ExecuteJob(job, var rng)
+								}
+								.None => {
+									if self.IsStopping() {
+										break
+									}
+									time.SleepMillis(pollMs)
+								}
+							}
+						}
+						.Err(_) => {
+							if self.IsStopping() {
+								break
+							}
+							time.SleepMillis(pollMs)
+						}
+					}
+				}
+			}
+			wIdx += 1
+		}
+		.Ok(.())
+	}
+
+	/// Signals all workers to stop accepting new jobs and blocks until all in-flight jobs finish draining.
+	pub fun Shutdown(self) {
+		var g = self.stateLock.Write()
+		let wasStarted = g.Get().started
+		g.Get().stopping = true
+		g.Unlock()
+		if wasStarted {
+			self.wg.Wait()
+		}
+	}
+
+	/// Returns total jobs completed and failed by this worker pool.
+	pub fun WorkerCounters(self) -> struct(I64, I64) {
+		var g = self.stateLock.Read()
+		defer {
+			g.Unlock()
+		}
+		.(g.Get().processedCount, g.Get().failedCount)
+	}
+}

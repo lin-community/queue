@@ -1,0 +1,285 @@
+//! Core job models, priority scheduling modes, retry backoff math, and Prometheus stats export.
+
+import std.rand
+import std.strings
+
+/// Lifecycle state of a background job.
+pub enum JobState {
+	Pending
+	Scheduled
+	Running
+	Completed
+	Retrying
+	Dead
+	Cancelled
+}
+
+def JobState: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Pending => "pending"
+			.Scheduled => "scheduled"
+			.Running => "running"
+			.Completed => "completed"
+			.Retrying => "retrying"
+			.Dead => "dead"
+			.Cancelled => "cancelled"
+		}
+	}
+}
+
+/// Parses a lowercase job state string.
+pub fun ParseJobState(s: String) -> JobState {
+	let low = s.Trim().ToAsciiLower()
+	if low == "scheduled" {
+		return .Scheduled
+	}
+	if low == "running" {
+		return .Running
+	}
+	if low == "completed" {
+		return .Completed
+	}
+	if low == "retrying" {
+		return .Retrying
+	}
+	if low == "dead" {
+		return .Dead
+	}
+	if low == "cancelled" {
+		return .Cancelled
+	}
+	.Pending
+}
+
+/// Multi-queue selection strategy.
+pub enum QueueScheduleMode {
+	/// Always drains higher-weight queues completely before lower-weight queues.
+	StrictPriority
+	/// Deterministic weighted fair round-robin proportional to each queue's positive weight.
+	WeightedPriority
+}
+
+/// Queue name paired with a positive scheduling weight (higher weight = higher priority / share).
+pub struct QueueWeight {
+	pub queue: String
+	pub weight: I64 = 1
+}
+
+/// Exponential backoff configuration for failed job retries.
+pub struct RetryConfig {
+	pub maxAttempts: I64 = 3
+	pub baseDelayMs: I64 = 100
+	pub maxDelayMs: I64 = 60000
+	pub jitter: Bool = true
+}
+
+def RetryConfig {
+	pub fun Default() -> RetryConfig {
+		RetryConfig{}
+	}
+
+	/// Computes overflow-safe saturating exponential backoff delay for 1-based `attempt`.
+	pub fun ComputeDelayMs(self, attempt: I64, var rng: rand.Rng) -> I64 {
+		let base = if self.baseDelayMs > 0 {
+			self.baseDelayMs
+		} else {
+			1
+		}
+		let cap = if self.maxDelayMs >= base {
+			self.maxDelayMs
+		} else {
+			base
+		}
+		let exp = if attempt <= 1 {
+			0
+		} else if attempt - 1 > 20 {
+			20
+		} else {
+			attempt - 1
+		}
+		var factor: I64 = 1
+		var k: I64 = 0
+		for k < exp {
+			factor = factor * 2
+			k += 1
+		}
+		let raw = if base > cap / factor {
+			cap
+		} else {
+			base * factor
+		}
+		let clamped = if raw > cap { cap } else { raw }
+		if !self.jitter || clamped <= 1 {
+			return clamped
+		}
+		// Full jitter in [clamped/2, clamped] so retries spread out without zero-delay hot loops.
+		let half = clamped / 2
+		let span = clamped - half
+		if span <= 0 {
+			return clamped
+		}
+		half + rng.NextRange(0, span + 1)
+	}
+}
+
+/// Background job descriptor & runtime metadata.
+pub struct Job {
+	pub id: String = ""
+	pub queue: String = "default"
+	pub kind: String
+	pub payload: String = ""
+	/// Higher priority runs first within the same queue.
+	pub priority: I64 = 0
+	pub state: JobState = .Pending
+	pub attempts: I64 = 0
+	pub maxAttempts: I64 = 3
+	/// Scheduled execution timestamp in Unix milliseconds (`0` = immediate).
+	pub runAtMs: I64 = 0
+	/// Optional deduplication key guarded by `uniqueTtlMs`.
+	pub uniqueKey: String = ""
+	/// Deduplication TTL in milliseconds (`0` = no dedup lock unless `uniqueKey` set, defaults to 60000 ms).
+	pub uniqueTtlMs: I64 = 0
+	pub createdAtMs: I64 = 0
+	pub updatedAtMs: I64 = 0
+	pub lastError: String = ""
+}
+
+def Job {
+	/// Constructs a new immediate job with sensible defaults.
+	pub fun New(id: String, queue: String, kind: String, payload: String) -> Job {
+		Job{
+			id: id
+			queue: if queue.Len() > 0 { queue } else { "default" }
+			kind: kind
+			payload: payload
+		}
+	}
+
+	/// Validates mandatory job fields.
+	pub fun Validate(self) -> Unit ! JobError {
+		if self.kind.Trim().Len() == 0 {
+			return .Err(JobError.New(.InvalidJob, "job kind must not be empty"))
+		}
+		if self.queue.Trim().Len() == 0 {
+			return .Err(JobError.New(.InvalidJob, "job queue must not be empty"))
+		}
+		if self.maxAttempts < 1 {
+			return .Err(JobError.New(.InvalidJob, "job maxAttempts must be >= 1"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Point-in-time queue telemetry snapshot with Prometheus text exposition formatting.
+pub struct QueueStats {
+	pub enqueued: I64 = 0
+	pub completed: I64 = 0
+	pub retried: I64 = 0
+	pub deadLettered: I64 = 0
+	pub deduplicated: I64 = 0
+	pub pending: I64 = 0
+	pub scheduled: I64 = 0
+	pub running: I64 = 0
+	pub dead: I64 = 0
+	pub perQueuePending: Map[String, I64] = [:]
+}
+
+fun EscapePromLabelValue(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'\\' {
+			sb.Append(#"\\"#)
+		} else if b == b'"' {
+			sb.Append(#"\""#)
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+def QueueStats {
+	/// Formats this snapshot in Prometheus text exposition format (`0.0.4`).
+	pub fun FormatPrometheus(self, prefix: String) -> String {
+		let pfx = if prefix.Trim().Len() > 0 {
+			prefix.Trim()
+		} else {
+			"jobq"
+		}
+		let sb = StringBuilder.New()
+
+		sb.Append("# HELP " + pfx + "_jobs_enqueued_total Total jobs enqueued\n")
+		sb.Append("# TYPE " + pfx + "_jobs_enqueued_total counter\n")
+		sb.Append(pfx + "_jobs_enqueued_total ")
+		sb.AppendI64(self.enqueued)
+		sb.AppendByte(b'\n')
+
+		sb.Append("# HELP " + pfx + "_jobs_completed_total Total jobs completed successfully\n")
+		sb.Append("# TYPE " + pfx + "_jobs_completed_total counter\n")
+		sb.Append(pfx + "_jobs_completed_total ")
+		sb.AppendI64(self.completed)
+		sb.AppendByte(b'\n')
+
+		sb.Append("# HELP " + pfx + "_jobs_retried_total Total job retry transitions\n")
+		sb.Append("# TYPE " + pfx + "_jobs_retried_total counter\n")
+		sb.Append(pfx + "_jobs_retried_total ")
+		sb.AppendI64(self.retried)
+		sb.AppendByte(b'\n')
+
+		sb.Append("# HELP " + pfx + "_jobs_dead_lettered_total Total jobs moved to DLQ\n")
+		sb.Append("# TYPE " + pfx + "_jobs_dead_lettered_total counter\n")
+		sb.Append(pfx + "_jobs_dead_lettered_total ")
+		sb.AppendI64(self.deadLettered)
+		sb.AppendByte(b'\n')
+
+		sb.Append("# HELP " + pfx + "_jobs_deduplicated_total Total duplicate jobs rejected by UniqueKey TTL lock\n")
+		sb.Append("# TYPE " + pfx + "_jobs_deduplicated_total counter\n")
+		sb.Append(pfx + "_jobs_deduplicated_total ")
+		sb.AppendI64(self.deduplicated)
+		sb.AppendByte(b'\n')
+
+		sb.Append("# HELP " + pfx + "_jobs_pending Current number of ready pending jobs\n")
+		sb.Append("# TYPE " + pfx + "_jobs_pending gauge\n")
+		sb.Append(pfx + "_jobs_pending ")
+		sb.AppendI64(self.pending)
+		sb.AppendByte(b'\n')
+
+		sb.Append("# HELP " + pfx + "_jobs_scheduled Current number of delayed/retrying scheduled jobs\n")
+		sb.Append("# TYPE " + pfx + "_jobs_scheduled gauge\n")
+		sb.Append(pfx + "_jobs_scheduled ")
+		sb.AppendI64(self.scheduled)
+		sb.AppendByte(b'\n')
+
+		sb.Append("# HELP " + pfx + "_jobs_running Current number of in-flight running jobs\n")
+		sb.Append("# TYPE " + pfx + "_jobs_running gauge\n")
+		sb.Append(pfx + "_jobs_running ")
+		sb.AppendI64(self.running)
+		sb.AppendByte(b'\n')
+
+		sb.Append("# HELP " + pfx + "_jobs_dlq Current number of jobs in the dead letter queue\n")
+		sb.Append("# TYPE " + pfx + "_jobs_dlq gauge\n")
+		sb.Append(pfx + "_jobs_dlq ")
+		sb.AppendI64(self.dead)
+		sb.AppendByte(b'\n')
+
+		if self.perQueuePending.Len() > 0 {
+			sb.Append("# HELP " + pfx + "_queue_pending Pending jobs per queue\n")
+			sb.Append("# TYPE " + pfx + "_queue_pending gauge\n")
+			for qName in self.perQueuePending.Keys() {
+				if let .Some(cnt) = self.perQueuePending.Get(qName) {
+					sb.Append(pfx + "_queue_pending{queue=\"" + EscapePromLabelValue(qName) + "\"} ")
+					sb.AppendI64(cnt)
+					sb.AppendByte(b'\n')
+				}
+			}
+		}
+
+		sb.Build()
+	}
+}

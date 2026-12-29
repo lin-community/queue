@@ -1,0 +1,131 @@
+//! Recurring cron job scheduler backed by `lin-community/cron` (`HAS_THREADS` targets).
+
+@file:When(BuildTarget.HAS_THREADS)
+
+import cron
+import std.sync
+
+/// Recurring cron job specification registered with `RecurringScheduler`.
+pub struct RecurringJobSpec {
+	pub name: String
+	pub cronExpr: String
+	pub queue: String = "default"
+	pub kind: String
+	pub payload: String = ""
+	pub priority: I64 = 0
+	pub maxAttempts: I64 = 3
+	/// Dedup TTL in ms for each scheduled slot (default 60s).
+	pub uniqueTtlMs: I64 = 60000
+}
+
+struct RegisteredCronJob {
+	spec: RecurringJobSpec
+	schedule: cron.CronSchedule
+	nextRunSec: I64
+}
+
+/// Deterministic recurring job scheduler backed by `lin-community/cron`.
+///
+/// Enqueues due jobs with deterministic `UniqueKey = "cron:<name>:<dueSec>"` so repeated
+/// ticks across replicas never duplicate execution for the same scheduled slot.
+pub struct RecurringScheduler {
+	lock: sync.RwLock[List[RegisteredCronJob]]
+}
+
+def RecurringScheduler {
+	pub fun New() -> RecurringScheduler {
+		RecurringScheduler{ lock: sync.RwLock[List[RegisteredCronJob]].New([]) }
+	}
+
+	/// Parses `spec.cronExpr` via `cron.Cron.Parse` and registers the recurring job starting after `nowSec`.
+	pub fun Register(self, spec: RecurringJobSpec, nowSec: I64) -> I64 ! JobError {
+		if spec.name.Len() == 0 || spec.kind.Len() == 0 {
+			return .Err(JobError.New(.InvalidConfig, "recurring job name and kind must be non-empty"))
+		}
+		let parsed = match cron.Cron.Parse(spec.cronExpr) {
+			.Ok(s) => s
+			.Err(e) => return .Err(JobError.New(.InvalidCron, "invalid cron expression '" + spec.cronExpr + "': " + e.ToString()))
+		}
+		let nextSec = match parsed.NextAfter(nowSec) {
+			.Ok(t) => t
+			.Err(e) => return .Err(JobError.New(.InvalidCron, "cron next-run error: " + e.ToString()))
+		}
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		g.Get().Push(RegisteredCronJob{ spec: spec; schedule: parsed; nextRunSec: nextSec })
+		.Ok(nextSec)
+	}
+
+	/// Returns the count of registered recurring entries.
+	pub fun Count(self) -> I64 {
+		var g = self.lock.Read()
+		defer {
+			g.Unlock()
+		}
+		g.Get().Len()
+	}
+
+	/// Advances the scheduler to `nowMs`, enqueuing every due recurring job into `broker` with idempotent `UniqueKey`.
+	pub fun Tick(self, broker: dyn JobBroker, nowMs: I64) -> I64 ! JobError {
+		let nowSec = nowMs / 1000
+		var enqueued: I64 = 0
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let entries = *g.Get()
+		var i = 0
+		for i < entries.Len() {
+			var entry = entries[i]
+			if entry.nextRunSec <= nowSec {
+				let dueSec = entry.nextRunSec
+				let job = Job{
+					id: ""
+					queue: if entry.spec.queue.Len() > 0 {
+						entry.spec.queue
+					} else {
+						"default"
+					}
+					kind: entry.spec.kind
+					payload: entry.spec.payload
+					priority: entry.spec.priority
+					state: .Pending
+					attempts: 0
+					maxAttempts: entry.spec.maxAttempts
+					runAtMs: nowMs
+					uniqueKey: "cron:" + entry.spec.name + ":" + dueSec.ToString()
+					uniqueTtlMs: if entry.spec.uniqueTtlMs > 0 {
+						entry.spec.uniqueTtlMs
+					} else {
+						60000
+					}
+					createdAtMs: nowMs
+					updatedAtMs: nowMs
+					lastError: ""
+				}
+				match broker.Enqueue(job, nowMs) {
+					.Ok(_) => {
+						enqueued += 1
+					}
+					.Err(e) => {
+						if e.kind != .DuplicateJob {
+							return .Err(e)
+						}
+					}
+				}
+				let afterSec = if nowSec > dueSec { nowSec } else { dueSec }
+				match entry.schedule.NextAfter(afterSec) {
+					.Ok(nxt) => {
+						entry.nextRunSec = nxt
+					}
+					.Err(e) => return .Err(JobError.New(.InvalidCron, "cron advance failed: " + e.ToString()))
+				}
+				entries[i] = entry
+			}
+			i += 1
+		}
+		.Ok(enqueued)
+	}
+}

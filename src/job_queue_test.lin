@@ -1,0 +1,605 @@
+//! Unit tests for `job-queue`: MemoryBroker, RedisBroker, SqlBroker, priority queues,
+//! delayed RunAt, UniqueKey TTL dedup, exponential retry + DLQ, cron recurring scheduler, and Prometheus stats.
+
+@file:When(BuildTarget.IS_TEST)
+
+import db
+import redis
+import std.rand
+import std.sync
+import std.testing
+
+@Test
+fun TestMemoryBrokerStrictAndWeightedPriorityDelayedDedupAndDlq(t: ^testing.Test) {
+	let broker = MemoryBroker.New()
+	let t0: I64 = 1700000000000
+
+	// 1. Strict priority queue ordering + within-queue priority
+	_ = match broker.Enqueue(
+		Job{
+			id: "low1"
+			queue: "low"
+			kind: "mail"
+			priority: 1
+		},
+		t0,
+	) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match broker.Enqueue(
+		Job{
+			id: "crit-p1"
+			queue: "critical"
+			kind: "pay"
+			priority: 1
+		},
+		t0,
+	) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match broker.Enqueue(
+		Job{
+			id: "crit-p9"
+			queue: "critical"
+			kind: "pay"
+			priority: 9
+		},
+		t0,
+	) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let queues: List[QueueWeight] = [
+		QueueWeight{ queue: "critical"; weight: 3 },
+		QueueWeight{ queue: "low"; weight: 1 },
+	]
+	let j1 = match broker.Dequeue(queues, .StrictPriority, t0) {
+		.Ok(.Some(j)) => j
+		_ => {
+			t.Fail("expected crit-p9 first")
+			return
+		}
+	}
+	t.Equal(j1.id, "crit-p9", "strict priority drains critical highest priority first")
+	let j2 = match broker.Dequeue(queues, .StrictPriority, t0) {
+		.Ok(.Some(j)) => j
+		_ => {
+			t.Fail("expected crit-p1 second")
+			return
+		}
+	}
+	t.Equal(j2.id, "crit-p1", "strict priority drains remaining critical before low")
+	let j3 = match broker.Dequeue(queues, .StrictPriority, t0) {
+		.Ok(.Some(j)) => j
+		_ => {
+			t.Fail("expected low1 third")
+			return
+		}
+	}
+	t.Equal(j3.id, "low1", "strict priority drains low last")
+
+	// 2. Weighted priority fairness (critical:2, low:1 -> serves low without starvation)
+	let wb = MemoryBroker.New()
+	var i = 0
+	for i < 4 {
+		_ = wb.Enqueue(Job{ id: "c" + i.ToString(); queue: "critical"; kind: "k" }, t0)
+		_ = wb.Enqueue(Job{ id: "l" + i.ToString(); queue: "low"; kind: "k" }, t0)
+		i += 1
+	}
+	let wQueues: List[QueueWeight] = [
+		QueueWeight{ queue: "critical"; weight: 2 },
+		QueueWeight{ queue: "low"; weight: 1 },
+	]
+	var lowSeen = 0
+	var critSeen = 0
+	var step = 0
+	for step < 3 {
+		match wb.Dequeue(wQueues, .WeightedPriority, t0) {
+			.Ok(.Some(j)) => {
+				if j.queue == "low" {
+					lowSeen += 1
+				} else {
+					critSeen += 1
+				}
+			}
+			_ => t.Fail("weighted dequeue failed")
+		}
+		step += 1
+	}
+	t.Equal(critSeen, 2, "weighted 2:1 gives 2 slots to critical")
+	t.Equal(lowSeen, 1, "weighted 2:1 gives 1 slot to low without starvation")
+
+	// 3. Delayed RunAt promotion
+	let delayed = match broker.Enqueue(
+		Job{
+			id: "del1"
+			queue: "default"
+			kind: "sync"
+			runAtMs: t0 + 5000
+		},
+		t0,
+	) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(delayed.state.ToString(), "scheduled", "future job starts scheduled")
+	let pEarly = match broker.PromoteScheduled(t0 + 4999) {
+		.Ok(c) => c
+		.Err(_) => -1
+	}
+	t.Equal(pEarly, 0, "delayed job not promoted before runAtMs")
+	let pDue = match broker.PromoteScheduled(t0 + 5000) {
+		.Ok(c) => c
+		.Err(_) => -1
+	}
+	t.Equal(pDue, 1, "delayed job promoted at runAtMs")
+
+	// 4. UniqueKey dedup lock with TTL
+	_ = match broker.Enqueue(
+		Job{
+			id: "u1"
+			queue: "default"
+			kind: "invoice"
+			uniqueKey: "inv:42"
+			uniqueTtlMs: 3000
+		},
+		t0,
+	) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match broker.Enqueue(
+		Job{
+			id: "u2"
+			queue: "default"
+			kind: "invoice"
+			uniqueKey: "inv:42"
+			uniqueTtlMs: 3000
+		},
+		t0 + 1000,
+	) {
+		.Ok(_) => t.Fail("duplicate uniqueKey within TTL must be rejected")
+		.Err(e) => t.Equal(e.kind.ToString(), "DuplicateJob", "duplicate job error kind")
+	}
+	// After TTL expires, same uniqueKey succeeds
+	_ = match broker.Enqueue(
+		Job{
+			id: "u3"
+			queue: "default"
+			kind: "invoice"
+			uniqueKey: "inv:42"
+			uniqueTtlMs: 3000
+		},
+		t0 + 3000,
+	) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail("uniqueKey after TTL expiry should succeed: " + e.ToString())
+			return
+		}
+	}
+
+	// 5. Exponential retry -> DLQ -> Inspect -> Replay -> Purge
+	let retryCfg = RetryConfig{
+		maxAttempts: 2
+		baseDelayMs: 100
+		maxDelayMs: 1000
+		jitter: false
+	}
+	var rng = rand.Rng.FromSeed(7u64)
+	t.Equal(retryCfg.ComputeDelayMs(1, var rng), 100, "attempt 1 backoff")
+	t.Equal(retryCfg.ComputeDelayMs(2, var rng), 200, "attempt 2 backoff")
+
+	let dlqBroker = MemoryBroker.New()
+	_ = dlqBroker.Enqueue(
+		Job{
+			id: "flaky1"
+			queue: "default"
+			kind: "pay"
+			maxAttempts: 2
+		},
+		t0,
+	)
+	let dqQueues = [QueueWeight{ queue: "default"; weight: 1 }]
+	_ = dlqBroker.Dequeue(dqQueues, .StrictPriority, t0)
+	let st1 = match dlqBroker.Nack("flaky1", "timeout 1", 100, t0 + 10) {
+		.Ok(s) => s
+		.Err(_) => .Pending
+	}
+	t.Equal(st1.ToString(), "retrying", "first failure transitions to retrying")
+	_ = dlqBroker.Dequeue(dqQueues, .StrictPriority, t0 + 200)
+	let st2 = match dlqBroker.Nack("flaky1", "timeout 2", 200, t0 + 210) {
+		.Ok(s) => s
+		.Err(_) => .Pending
+	}
+	t.Equal(st2.ToString(), "dead", "exhausted attempts transitions to dead")
+
+	let dlqList: List[Job] = match dlqBroker.InspectDlq(10) {
+		.Ok(l) => l
+		.Err(_) => []
+	}
+	t.Equal(dlqList.Len(), 1, "DLQ contains 1 dead job")
+	t.Equal(dlqList[0].lastError, "timeout 2", "DLQ preserves last error")
+
+	let replayed = match dlqBroker.ReplayDlq("flaky1", t0 + 300) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(replayed.state.ToString(), "pending", "replayed job is pending")
+	t.Equal(replayed.attempts, 0, "replayed job resets attempts")
+
+	// Move back to DLQ to verify PurgeDlq
+	_ = dlqBroker.Dequeue(dqQueues, .StrictPriority, t0 + 300)
+	_ = dlqBroker.Nack("flaky1", "e1", 0, t0 + 301)
+	_ = dlqBroker.Dequeue(dqQueues, .StrictPriority, t0 + 302)
+	_ = dlqBroker.Nack("flaky1", "e2", 0, t0 + 303)
+	let purged = match dlqBroker.PurgeDlq() {
+		.Ok(n) => n
+		.Err(_) => -1
+	}
+	t.Equal(purged, 1, "PurgeDlq removes 1 dead job")
+
+	// 6. Prometheus stats exposition format
+	let stats = match broker.Stats(t0 + 5000) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let prom = stats.FormatPrometheus("myapp_jobq")
+	t.Assert(prom.Contains("# TYPE myapp_jobq_jobs_enqueued_total counter"), "Prometheus counter header")
+	t.Assert(prom.Contains("myapp_jobq_jobs_deduplicated_total 1"), "Prometheus dedup counter value")
+	t.Assert(prom.Contains(#"myapp_jobq_queue_pending{queue="default"}"#), "Prometheus per-queue gauge")
+}
+
+// Lightweight in-memory Redis emulator for testing RedisBroker RESP2 commands offline on all targets.
+struct MockRedisState {
+	kv: Map[String, String]
+	hashes: Map[String, Map[String, String]]
+	zsets: Map[String, Map[String, I64]]
+	lists: Map[String, List[String]]
+	commands: List[String]
+}
+
+struct MockRedisExec {
+	lock: sync.RwLock[MockRedisState]
+}
+
+def MockRedisExec {
+	fun New() -> MockRedisExec {
+		MockRedisExec{
+			lock: sync.RwLock[MockRedisState].New(MockRedisState{
+				kv: [:]
+				hashes: [:]
+				zsets: [:]
+				lists: [:]
+				commands: []
+			})
+		}
+	}
+}
+
+def MockRedisExec: RedisCommandExec {
+	pub fun Execute(self, args: List[String]) -> ^redis.Value ! JobError {
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		let cmd = args[0]
+		st.commands.Push(cmd)
+		if cmd == "SET" {
+			let key = args[1]
+			let val = args[2]
+			var isNx = false
+			for a in args {
+				if a == "NX" {
+					isNx = true
+				}
+			}
+			if isNx {
+				if let .Some(_) = st.kv.Get(key) {
+					return .Ok(box redis.Value.Null)
+				}
+			}
+			st.kv.Set(key, val)
+			return .Ok(box redis.Value.SimpleString("OK"))
+		}
+		if cmd == "HSET" {
+			let hk = args[1]
+			let field = args[2]
+			let val = args[3]
+			let h = match st.hashes.Get(hk) {
+				.Some(m) => m
+				.None => {
+					let nm: Map[String, String] = [:]
+					st.hashes.Set(hk, nm)
+					nm
+				}
+			}
+			h.Set(field, val)
+			return .Ok(box redis.Value.Integer(1))
+		}
+		if cmd == "HGET" {
+			if let .Some(h) = st.hashes.Get(args[1]) {
+				if let .Some(v) = h.Get(args[2]) {
+					return .Ok(box redis.Value.BulkString(v))
+				}
+			}
+			return .Ok(box redis.Value.Null)
+		}
+		if cmd == "ZADD" {
+			let zk = args[1]
+			let score = ParseI64OrZero(args[2])
+			let member = args[3]
+			let z = match st.zsets.Get(zk) {
+				.Some(m) => m
+				.None => {
+					let nm: Map[String, I64] = [:]
+					st.zsets.Set(zk, nm)
+					nm
+				}
+			}
+			z.Set(member, score)
+			return .Ok(box redis.Value.Integer(1))
+		}
+		if cmd == "ZRANGE" || cmd == "ZRANGEBYSCORE" {
+			let items: List[^redis.Value] = []
+			if let .Some(z) = st.zsets.Get(args[1]) {
+				let maxScore = if cmd == "ZRANGEBYSCORE" {
+					ParseI64OrZero(args[3])
+				} else {
+					9223372036854775807
+				}
+				var bestKey = ""
+				var bestScore: I64 = 9223372036854775807
+				var found = false
+				for mk in z.Keys() {
+					if let .Some(sc) = z.Get(mk) {
+						if cmd == "ZRANGEBYSCORE" {
+							if sc <= maxScore {
+								items.Push(box redis.Value.BulkString(mk))
+							}
+						} else if !found || sc < bestScore {
+							found = true
+							bestScore = sc
+							bestKey = mk
+						}
+					}
+				}
+				if cmd == "ZRANGE" && found {
+					items.Push(box redis.Value.BulkString(bestKey))
+				}
+			}
+			return .Ok(box redis.Value.Array(items))
+		}
+		if cmd == "ZREM" {
+			if let .Some(z) = st.zsets.Get(args[1]) {
+				let kept: Map[String, I64] = [:]
+				for mk in z.Keys() {
+					if mk != args[2] {
+						if let .Some(sc) = z.Get(mk) {
+							kept.Set(mk, sc)
+						}
+					}
+				}
+				st.zsets.Set(args[1], kept)
+			}
+			return .Ok(box redis.Value.Integer(1))
+		}
+		if cmd == "ZCARD" {
+			if let .Some(z) = st.zsets.Get(args[1]) {
+				return .Ok(box redis.Value.Integer(z.Len()))
+			}
+			return .Ok(box redis.Value.Integer(0))
+		}
+		if cmd == "RPUSH" {
+			let l = match st.lists.Get(args[1]) {
+				.Some(cur) => cur
+				.None => {
+					let nl: List[String] = []
+					st.lists.Set(args[1], nl)
+					nl
+				}
+			}
+			l.Push(args[2])
+			return .Ok(box redis.Value.Integer(l.Len()))
+		}
+		if cmd == "LRANGE" {
+			let items: List[^redis.Value] = []
+			if let .Some(l) = st.lists.Get(args[1]) {
+				for v in l {
+					items.Push(box redis.Value.BulkString(v))
+				}
+			}
+			return .Ok(box redis.Value.Array(items))
+		}
+		if cmd == "LLEN" {
+			if let .Some(l) = st.lists.Get(args[1]) {
+				return .Ok(box redis.Value.Integer(l.Len()))
+			}
+			return .Ok(box redis.Value.Integer(0))
+		}
+		if cmd == "LREM" {
+			if let .Some(l) = st.lists.Get(args[1]) {
+				st.lists.Set(args[1], RemoveIdFromList(l, args[3]))
+			}
+			return .Ok(box redis.Value.Integer(1))
+		}
+		if cmd == "DEL" {
+			st.lists.Set(args[1], [])
+			return .Ok(box redis.Value.Integer(1))
+		}
+		.Ok(box redis.Value.SimpleString("OK"))
+	}
+}
+
+@Test
+fun TestRedisBrokerProtocolAdapterAndRespWireEncoding(t: ^testing.Test) {
+	let mockExec = MockRedisExec.New()
+	let rb = RedisBroker.New(RedisBrokerConfig{ keyPrefix: "testq" }, mockExec)
+	let t0: I64 = 1700000000000
+
+	// Wire RESP2 command encoding verification
+	let dedupFrame = rb.BuildDedupWireCommand("order:1", "job-1", 5000)
+	t.Assert(dedupFrame.Contains("$3\r\nSET\r\n"), "RESP2 SET command")
+	t.Assert(dedupFrame.Contains("testq:uniq:order:1"), "RESP2 unique key")
+	t.Assert(dedupFrame.Contains("$2\r\nNX\r\n"), "RESP2 NX flag")
+
+	let j = match rb.Enqueue(
+		Job{
+			id: "rj1"
+			queue: "emails"
+			kind: "send_email"
+			payload: #"{"to":"a@b.com"}"#
+			priority: 5
+			maxAttempts: 1
+			uniqueKey: "mail:1"
+			uniqueTtlMs: 5000
+		},
+		t0,
+	) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(j.id, "rj1", "redis enqueued id")
+
+	// Duplicate uniqueKey rejected via SET NX
+	match rb.Enqueue(
+		Job{
+			id: "rj2"
+			queue: "emails"
+			kind: "send_email"
+			uniqueKey: "mail:1"
+			uniqueTtlMs: 5000
+		},
+		t0 + 10,
+	) {
+		.Ok(_) => t.Fail("redis broker must reject active uniqueKey")
+		.Err(e) => t.Equal(e.kind.ToString(), "DuplicateJob", "redis duplicate error")
+	}
+
+	let dq = match rb.Dequeue([QueueWeight{ queue: "emails"; weight: 1 }], .StrictPriority, t0 + 20) {
+		.Ok(.Some(v)) => v
+		_ => {
+			t.Fail("redis dequeue failed")
+			return
+		}
+	}
+	t.Equal(dq.id, "rj1", "redis dequeued job")
+	t.Equal(dq.attempts, 1, "attempt incremented")
+
+	// Max attempts = 1 -> Nack sends to Redis DLQ
+	let nackSt = match rb.Nack("rj1", "smtp 550", 0, t0 + 30) {
+		.Ok(s) => s
+		.Err(_) => .Pending
+	}
+	t.Equal(nackSt.ToString(), "dead", "redis nack moves to DLQ")
+	let dlq: List[Job] = match rb.InspectDlq(10) {
+		.Ok(l) => l
+		.Err(_) => []
+	}
+	t.Equal(dlq.Len(), 1, "redis DLQ has 1 job")
+}
+
+@Test
+fun TestSqlBrokerProtocolAdapterAndRecurringCronScheduler(t: ^testing.Test) {
+	let mockDrv = db.MockDriver.New(.Postgres)
+	let sqlBroker = SqlBroker.New(mockDrv.Database(), SqlBrokerConfig{ tablePrefix: "app_jobq_" })
+	let ddl = sqlBroker.SchemaDdl()
+	t.Equal(ddl.Len(), 4, "SQL broker emits 4 DDL statements")
+	t.Assert(ddl[0].Contains("CREATE TABLE IF NOT EXISTS app_jobq_jobs"), "jobs table DDL")
+
+	let t0: I64 = 1700000000000
+	mockDrv.PushExecResult(db.ExecResult{ rowsAffected: 1 })
+	let enq = match sqlBroker.Enqueue(
+		Job{
+			id: "sj1"
+			queue: "billing"
+			kind: "charge"
+			payload: #"{"amt":100}"#
+			priority: 10
+		},
+		t0,
+	) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(enq.id, "sj1", "SQL enqueued job id")
+	let sqls = mockDrv.RecordedSqls()
+	t.Equal(sqls.Len(), 1, "1 parameterized INSERT executed")
+	t.Assert(sqls[0].Contains("INSERT INTO app_jobq_jobs") && sqls[0].Contains("$14"), "Postgres $1..$14 placeholders")
+
+	// PromoteScheduled SQL
+	mockDrv.PushExecResult(db.ExecResult{ rowsAffected: 3 })
+	let promoted = match sqlBroker.PromoteScheduled(t0 + 1000) {
+		.Ok(n) => n
+		.Err(_) => -1
+	}
+	t.Equal(promoted, 3, "SQL promote returns affected rows")
+
+	// Recurring cron scheduler test
+	let memBroker = MemoryBroker.New()
+	let rec = RecurringScheduler.New()
+	let nextSec = match rec.Register(
+		RecurringJobSpec{
+			name: "cleanup"
+			cronExpr: "*/5 * * * *"
+			queue: "maintenance"
+			kind: "gc_temp"
+		},
+		1700000000,
+	) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(nextSec > 1700000000, "cron computes future next run time")
+
+	let firedEarly = match rec.Tick(memBroker, (nextSec - 1) * 1000) {
+		.Ok(n) => n
+		.Err(_) => -1
+	}
+	t.Equal(firedEarly, 0, "cron does not fire before nextSec")
+
+	let firedDue = match rec.Tick(memBroker, nextSec * 1000) {
+		.Ok(n) => n
+		.Err(_) => -1
+	}
+	t.Equal(firedDue, 1, "cron fires once when due")
+
+	let firedDup = match rec.Tick(memBroker, nextSec * 1000) {
+		.Ok(n) => n
+		.Err(_) => -1
+	}
+	t.Equal(firedDup, 0, "repeated tick at same instant does not duplicate")
+}

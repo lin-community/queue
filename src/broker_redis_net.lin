@@ -1,0 +1,31 @@
+//! Live TCP/TLS `RedisCommandExec` implementation wrapping `redis.Client` on `HAS_NET` targets.
+
+@file:When(BuildTarget.HAS_NET)
+
+import redis
+import std.sync
+
+/// Live Redis client adapter implementing `RedisCommandExec` behind a `sync.RwLock`.
+pub struct LiveRedisExecutor {
+	clientLock: sync.RwLock[redis.Client]
+}
+
+def LiveRedisExecutor {
+	pub fun New(client: redis.Client) -> LiveRedisExecutor {
+		LiveRedisExecutor{ clientLock: sync.RwLock[redis.Client].New(client) }
+	}
+}
+
+def LiveRedisExecutor: RedisCommandExec {
+	pub fun Execute(self, args: List[String]) -> ^redis.Value ! JobError {
+		var g = self.clientLock.Write()
+		defer {
+			g.Unlock()
+		}
+		let client = g.Get()
+		match client.Do(args) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(JobError.New(.BrokerError, "redis command failed: " + e.ToString()))
+		}
+	}
+}

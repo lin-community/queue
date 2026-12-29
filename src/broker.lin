@@ -1,0 +1,472 @@
+//! `JobBroker` DIP trait and thread-safe in-memory `MemoryBroker` implementation.
+
+import std.sync
+
+/// Dependency-inversion trait for pluggable job queue storage backends (Memory, Redis, SQL).
+///
+/// Uses `self` receivers so `dyn JobBroker` dispatch works safely across concurrent workers.
+pub trait JobBroker {
+	pub fun Enqueue(self, job: Job, nowMs: I64) -> Job ! JobError
+	pub fun PromoteScheduled(self, nowMs: I64) -> I64 ! JobError
+	pub fun Dequeue(self, queues: List[QueueWeight], mode: QueueScheduleMode, nowMs: I64) -> ?Job ! JobError
+	pub fun Ack(self, jobId: String, nowMs: I64) -> Unit ! JobError
+	pub fun Nack(self, jobId: String, errMsg: String, retryDelayMs: I64, nowMs: I64) -> JobState ! JobError
+	pub fun InspectDlq(self, limit: I64) -> List[Job] ! JobError
+	pub fun ReplayDlq(self, jobId: String, nowMs: I64) -> Job ! JobError
+	pub fun PurgeDlq(self) -> I64 ! JobError
+	pub fun GetJob(self, jobId: String) -> ?Job ! JobError
+	pub fun Stats(self, nowMs: I64) -> QueueStats ! JobError
+}
+
+struct MemoryBrokerState {
+	jobs: Map[String, Job]
+	readyOrder: List[String]
+	scheduledIds: List[String]
+	dlqIds: List[String]
+	uniqueLocks: Map[String, I64]
+	nextSeq: I64
+	weightedCursor: I64
+	enqueued: I64
+	completed: I64
+	retried: I64
+	deadLettered: I64
+	deduplicated: I64
+	maxQueueSize: I64
+}
+
+fun RemoveIdFromList(list: List[String], targetId: String) -> List[String] {
+	let out: List[String] = []
+	for id in list {
+		if id != targetId {
+			out.Push(id)
+		}
+	}
+	out
+}
+
+/// Sorts queue weights descending by weight (selection sort; queue lists are small).
+fun SortQueuesByWeightDesc(queues: List[QueueWeight]) -> List[QueueWeight] {
+	let out: List[QueueWeight] = []
+	for q in queues {
+		out.Push(q)
+	}
+	var i = 0
+	for i < out.Len() {
+		var best = i
+		var j = i + 1
+		for j < out.Len() {
+			if out[j].weight > out[best].weight {
+				best = j
+			}
+			j += 1
+		}
+		if best != i {
+			let tmp = out[i]
+			out[i] = out[best]
+			out[best] = tmp
+		}
+		i += 1
+	}
+	out
+}
+
+/// Builds a deterministic weighted round-robin queue schedule slot table.
+fun BuildWeightedSlots(queues: List[QueueWeight]) -> List[String] {
+	let slots: List[String] = []
+	for q in queues {
+		let w = if q.weight <= 0 {
+			1
+		} else if q.weight > 64 {
+			64
+		} else {
+			q.weight
+		}
+		var k: I64 = 0
+		for k < w {
+			slots.Push(q.queue)
+			k += 1
+		}
+	}
+	slots
+}
+
+/// Thread-safe in-memory `JobBroker` implementation supporting strict/weighted priorities,
+/// delayed `RunAt`, `UniqueKey` TTL deduplication, retries, DLQ, and Prometheus telemetry.
+pub struct MemoryBroker {
+	lock: sync.RwLock[MemoryBrokerState]
+}
+
+def MemoryBroker {
+	/// Creates an unbounded (up to 1,000,000 pending jobs) `MemoryBroker`.
+	pub fun New() -> MemoryBroker {
+		MemoryBroker.WithMaxQueueSize(1000000)
+	}
+
+	/// Creates a `MemoryBroker` with an explicit pending/scheduled capacity bound.
+	pub fun WithMaxQueueSize(maxQueueSize: I64) -> MemoryBroker {
+		let cap = if maxQueueSize > 0 {
+			maxQueueSize
+		} else {
+			1000000
+		}
+		MemoryBroker{
+			lock: sync.RwLock[MemoryBrokerState].New(MemoryBrokerState{
+				jobs: [:]
+				readyOrder: []
+				scheduledIds: []
+				dlqIds: []
+				uniqueLocks: [:]
+				nextSeq: 0
+				weightedCursor: 0
+				enqueued: 0
+				completed: 0
+				retried: 0
+				deadLettered: 0
+				deduplicated: 0
+				maxQueueSize: cap
+			})
+		}
+	}
+}
+
+fun PickBestPendingInQueue(st: ^MemoryBrokerState, queueName: String) -> ?String {
+	var bestId = ""
+	var bestPrio: I64 = -9223372036854775807
+	var found = false
+	for id in st.readyOrder {
+		if let .Some(j) = st.jobs.Get(id) {
+			if j.state == .Pending && j.queue == queueName {
+				if !found || j.priority > bestPrio {
+					found = true
+					bestPrio = j.priority
+					bestId = id
+				}
+			}
+		}
+	}
+	if !found {
+		return .None
+	}
+	.Some(bestId)
+}
+
+def MemoryBroker: JobBroker {
+	pub fun Enqueue(self, job: Job, nowMs: I64) -> Job ! JobError {
+		try job.Validate()
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+
+		if st.readyOrder.Len() + st.scheduledIds.Len() >= st.maxQueueSize {
+			return .Err(JobError.New(.QueueFull, "broker queue capacity reached"))
+		}
+
+		// UniqueKey deduplication lock with TTL.
+		if job.uniqueKey.Len() > 0 {
+			if let .Some(expMs) = st.uniqueLocks.Get(job.uniqueKey) {
+				if expMs > nowMs {
+					st.deduplicated = st.deduplicated + 1
+					return .Err(JobError.New(.DuplicateJob, "duplicate active uniqueKey: " + job.uniqueKey))
+				}
+			}
+			let ttl = if job.uniqueTtlMs > 0 {
+				job.uniqueTtlMs
+			} else {
+				60000
+			}
+			st.uniqueLocks.Set(job.uniqueKey, nowMs + ttl)
+		}
+
+		var stored = job
+		if stored.id.Len() == 0 {
+			st.nextSeq = st.nextSeq + 1
+			stored.id = "job-" + st.nextSeq.ToString()
+		}
+		if stored.createdAtMs == 0 {
+			stored.createdAtMs = nowMs
+		}
+		stored.updatedAtMs = nowMs
+
+		if stored.runAtMs > nowMs {
+			stored.state = .Scheduled
+			st.scheduledIds.Push(stored.id)
+		} else {
+			stored.state = .Pending
+			st.readyOrder.Push(stored.id)
+		}
+		st.jobs.Set(stored.id, stored)
+		st.enqueued = st.enqueued + 1
+		.Ok(stored)
+	}
+
+	pub fun PromoteScheduled(self, nowMs: I64) -> I64 ! JobError {
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		let remaining: List[String] = []
+		var promoted: I64 = 0
+		for id in st.scheduledIds {
+			if let .Some(j) = st.jobs.Get(id) {
+				if j.runAtMs <= nowMs {
+					var updated = j
+					updated.state = .Pending
+					updated.updatedAtMs = nowMs
+					st.jobs.Set(id, updated)
+					st.readyOrder.Push(id)
+					promoted += 1
+				} else {
+					remaining.Push(id)
+				}
+			}
+		}
+		st.scheduledIds = remaining
+		.Ok(promoted)
+	}
+
+	pub fun Dequeue(self, queues: List[QueueWeight], mode: QueueScheduleMode, nowMs: I64) -> ?Job ! JobError {
+		if queues.Len() == 0 {
+			return .Ok(.None)
+		}
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+
+		// Auto-promote due delayed jobs before dequeueing.
+		if st.scheduledIds.Len() > 0 {
+			let remaining: List[String] = []
+			for id in st.scheduledIds {
+				if let .Some(j) = st.jobs.Get(id) {
+					if j.runAtMs <= nowMs {
+						var updated = j
+						updated.state = .Pending
+						updated.updatedAtMs = nowMs
+						st.jobs.Set(id, updated)
+						st.readyOrder.Push(id)
+					} else {
+						remaining.Push(id)
+					}
+				}
+			}
+			st.scheduledIds = remaining
+		}
+
+		var chosenId = ""
+		var found = false
+
+		match mode {
+			.StrictPriority => {
+				let ordered = SortQueuesByWeightDesc(queues)
+				for q in ordered {
+					if let .Some(id) = PickBestPendingInQueue(st, q.queue) {
+						chosenId = id
+						found = true
+						break
+					}
+				}
+			}
+			.WeightedPriority => {
+				let slots = BuildWeightedSlots(queues)
+				if slots.Len() > 0 {
+					let totalSlots = slots.Len()
+					var tried: I64 = 0
+					for tried < totalSlots {
+						let idx = (st.weightedCursor + tried) % totalSlots
+						let qName = slots[idx]
+						if let .Some(id) = PickBestPendingInQueue(st, qName) {
+							chosenId = id
+							found = true
+							st.weightedCursor = (idx + 1) % totalSlots
+							break
+						}
+						tried += 1
+					}
+				}
+			}
+		}
+
+		if !found {
+			return .Ok(.None)
+		}
+
+		st.readyOrder = RemoveIdFromList(st.readyOrder, chosenId)
+		match st.jobs.Get(chosenId) {
+			.Some(j) => {
+				var running = j
+				running.state = .Running
+				running.attempts = running.attempts + 1
+				running.updatedAtMs = nowMs
+				st.jobs.Set(chosenId, running)
+				.Ok(.Some(running))
+			}
+			.None => .Ok(.None)
+		}
+	}
+
+	pub fun Ack(self, jobId: String, nowMs: I64) -> Unit ! JobError {
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		match st.jobs.Get(jobId) {
+			.Some(j) => {
+				var done = j
+				done.state = .Completed
+				done.updatedAtMs = nowMs
+				st.jobs.Set(jobId, done)
+				st.completed = st.completed + 1
+				.Ok(.())
+			}
+			.None => .Err(JobError.New(.NotFound, "job not found: " + jobId))
+		}
+	}
+
+	pub fun Nack(self, jobId: String, errMsg: String, retryDelayMs: I64, nowMs: I64) -> JobState ! JobError {
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		match st.jobs.Get(jobId) {
+			.Some(j) => {
+				var updated = j
+				updated.lastError = errMsg
+				updated.updatedAtMs = nowMs
+				if updated.attempts < updated.maxAttempts {
+					updated.state = .Retrying
+					let delay = if retryDelayMs > 0 { retryDelayMs } else { 0 }
+					updated.runAtMs = nowMs + delay
+					st.jobs.Set(jobId, updated)
+					st.scheduledIds.Push(jobId)
+					st.retried = st.retried + 1
+					return .Ok(.Retrying)
+				}
+				updated.state = .Dead
+				st.jobs.Set(jobId, updated)
+				st.dlqIds.Push(jobId)
+				st.deadLettered = st.deadLettered + 1
+				.Ok(.Dead)
+			}
+			.None => .Err(JobError.New(.NotFound, "job not found: " + jobId))
+		}
+	}
+
+	pub fun InspectDlq(self, limit: I64) -> List[Job] ! JobError {
+		var g = self.lock.Read()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		let out: List[Job] = []
+		let cap = if limit > 0 { limit } else { st.dlqIds.Len() }
+		var i = 0
+		for i < st.dlqIds.Len() && out.Len() < cap {
+			if let .Some(j) = st.jobs.Get(st.dlqIds[i]) {
+				out.Push(j)
+			}
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	pub fun ReplayDlq(self, jobId: String, nowMs: I64) -> Job ! JobError {
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		var inDlq = false
+		for id in st.dlqIds {
+			if id == jobId {
+				inDlq = true
+				break
+			}
+		}
+		if !inDlq {
+			return .Err(JobError.New(.NotFound, "job not in DLQ: " + jobId))
+		}
+		st.dlqIds = RemoveIdFromList(st.dlqIds, jobId)
+		match st.jobs.Get(jobId) {
+			.Some(j) => {
+				var replayed = j
+				replayed.state = .Pending
+				replayed.attempts = 0
+				replayed.runAtMs = nowMs
+				replayed.lastError = ""
+				replayed.updatedAtMs = nowMs
+				st.jobs.Set(jobId, replayed)
+				st.readyOrder.Push(jobId)
+				.Ok(replayed)
+			}
+			.None => .Err(JobError.New(.NotFound, "job not found: " + jobId))
+		}
+	}
+
+	pub fun PurgeDlq(self) -> I64 ! JobError {
+		var g = self.lock.Write()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		let count = st.dlqIds.Len()
+		st.dlqIds = []
+		.Ok(count)
+	}
+
+	pub fun GetJob(self, jobId: String) -> ?Job ! JobError {
+		var g = self.lock.Read()
+		defer {
+			g.Unlock()
+		}
+		.Ok(g.Get().jobs.Get(jobId))
+	}
+
+	pub fun Stats(self, nowMs: I64) -> QueueStats ! JobError {
+		_ = nowMs
+		var g = self.lock.Read()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		var pending: I64 = 0
+		var scheduled: I64 = 0
+		var running: I64 = 0
+		let perQueue: Map[String, I64] = [:]
+		for id in st.jobs.Keys() {
+			if let .Some(j) = st.jobs.Get(id) {
+				match j.state {
+					.Pending => {
+						pending += 1
+						let prev = match perQueue.Get(j.queue) {
+							.Some(v) => v
+							.None => 0
+						}
+						perQueue.Set(j.queue, prev + 1)
+					}
+					.Scheduled => scheduled += 1
+					.Retrying => scheduled += 1
+					.Running => running += 1
+					_ => {}
+				}
+			}
+		}
+		.Ok(QueueStats{
+			enqueued: st.enqueued
+			completed: st.completed
+			retried: st.retried
+			deadLettered: st.deadLettered
+			deduplicated: st.deduplicated
+			pending: pending
+			scheduled: scheduled
+			running: running
+			dead: st.dlqIds.Len()
+			perQueuePending: perQueue
+		})
+	}
+}

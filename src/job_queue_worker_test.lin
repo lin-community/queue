@@ -1,0 +1,168 @@
+//! Live concurrent `WorkerPool` integration & `--race` test (`HAS_THREADS`).
+
+@file:When(BuildTarget.HAS_THREADS && BuildTarget.IS_TEST)
+
+import std.sync
+import std.testing
+import std.time
+
+fun IncrementCounter(lock: sync.RwLock[I64]) -> I64 {
+	var g = lock.Write()
+	defer {
+		g.Unlock()
+	}
+	let next = *g.Get() + 1
+	g.Set(next)
+	next
+}
+
+fun HandleCompute(lock: sync.RwLock[I64]) -> Unit ! String {
+	_ = IncrementCounter(lock)
+	.Ok(.())
+}
+
+fun HandleFlakyOnce(job: Job, attemptsLock: sync.RwLock[I64], okLock: sync.RwLock[I64]) -> Unit ! String {
+	_ = IncrementCounter(attemptsLock)
+	if job.attempts == 1 {
+		return .Err("transient error on attempt 1")
+	}
+	_ = IncrementCounter(okLock)
+	.Ok(.())
+}
+
+fun HandleAlwaysFail(_job: Job) -> Unit ! String {
+	.Err("permanent poison pill error")
+}
+
+@Test
+fun TestLiveConcurrentWorkerPoolIsolationRetryDlqAndGracefulShutdown(t: ^testing.Test) {
+	let broker = MemoryBroker.New()
+	let nowMs = time.SystemTime.Now().UnixMillis()
+
+	let poolCfg = WorkerPoolConfig{
+		concurrency: 4
+		queues: [
+			QueueWeight{ queue: "critical"; weight: 3 },
+			QueueWeight{ queue: "default"; weight: 1 },
+		]
+		mode: .WeightedPriority
+		pollIntervalMs: 5
+		retry: RetryConfig{
+			maxAttempts: 2
+			baseDelayMs: 5
+			maxDelayMs: 20
+			jitter: false
+		}
+	}
+	let pool = match WorkerPool.New(poolCfg, broker, .None) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let okCounterLock = sync.RwLock[I64].New(0)
+	let flakyAttemptsLock = sync.RwLock[I64].New(0)
+
+	pool.RegisterHandler("compute", { (_job) => HandleCompute(okCounterLock) })
+	pool.RegisterHandler("flaky_once", {
+		(job) => HandleFlakyOnce(job, flakyAttemptsLock, okCounterLock)
+	})
+	pool.RegisterHandler("always_fail", { (job) => HandleAlwaysFail(job) })
+
+	// Enqueue 24 normal jobs across critical + default, 1 flaky_once job, 1 always_fail poison pill,
+	// 1 delayed job (+20ms), and 1 unknown-handler job to verify complete error isolation.
+	var i = 0
+	for i < 24 {
+		let q = if i % 3 == 0 { "critical" } else { "default" }
+		_ = broker.Enqueue(
+			Job{
+				id: "ok-" + i.ToString()
+				queue: q
+				kind: "compute"
+				priority: i % 5
+				maxAttempts: 2
+			},
+			nowMs,
+		)
+		i += 1
+	}
+	_ = broker.Enqueue(
+		Job{
+			id: "flaky-1"
+			queue: "critical"
+			kind: "flaky_once"
+			maxAttempts: 2
+		},
+		nowMs,
+	)
+	_ = broker.Enqueue(
+		Job{
+			id: "poison-1"
+			queue: "default"
+			kind: "always_fail"
+			maxAttempts: 2
+		},
+		nowMs,
+	)
+	_ = broker.Enqueue(
+		Job{
+			id: "unknown-1"
+			queue: "default"
+			kind: "missing_handler"
+			maxAttempts: 1
+		},
+		nowMs,
+	)
+	_ = broker.Enqueue(
+		Job{
+			id: "delayed-1"
+			queue: "critical"
+			kind: "compute"
+			runAtMs: nowMs + 20
+			maxAttempts: 2
+		},
+		nowMs,
+	)
+
+	match pool.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Wait up to 3s for all 26 successful jobs + 2 dead-lettered jobs to drain.
+	var waitedMs = 0
+	for waitedMs < 3000 {
+		let st = match broker.Stats(time.SystemTime.Now().UnixMillis()) {
+			.Ok(s) => s
+			.Err(_) => QueueStats{}
+		}
+		if st.completed >= 26 && st.dead >= 2 && st.running == 0 {
+			break
+		}
+		time.SleepMillis(10)
+		waitedMs += 10
+	}
+
+	pool.Shutdown()
+
+	var cg = okCounterLock.Read()
+	let completedByHandlers = *cg.Get()
+	cg.Unlock()
+	t.Equal(completedByHandlers, 26, "24 normal + 1 delayed + 1 recovered flaky = 26 completed")
+
+	let finalStats = match broker.Stats(time.SystemTime.Now().UnixMillis()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(finalStats.completed, 26, "broker recorded 26 completions")
+	t.Equal(finalStats.dead, 2, "poison-1 + unknown-1 isolated into DLQ")
+	t.Equal(finalStats.running, 0, "graceful Shutdown drained all in-flight jobs")
+}

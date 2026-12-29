@@ -1,0 +1,452 @@
+//! Redis RESP2/RESP3 protocol adapter implementing `JobBroker` via `lin-community/redis`.
+
+import redis
+import std.strings
+import std.sync
+
+/// DIP executor for Redis commands, decoupling `RedisBroker` protocol logic from TCP sockets.
+pub trait RedisCommandExec {
+	pub fun Execute(self, args: List[String]) -> ^redis.Value ! JobError
+}
+
+/// Configuration for `RedisBroker`.
+pub struct RedisBrokerConfig {
+	pub keyPrefix: String = "jobq"
+}
+
+struct RedisBrokerState {
+	nextSeq: I64
+	weightedCursor: I64
+	enqueued: I64
+	completed: I64
+	retried: I64
+	deadLettered: I64
+	deduplicated: I64
+}
+
+fun JobFieldEncode(job: Job) -> String {
+	// Compact pipe-safe field serialization using length-prefixed segments (`len:val`).
+	let fields: List[String] = [
+		job.id, job.queue, job.kind, job.payload, job.priority.ToString(), job.state.ToString(),
+		job.attempts.ToString(), job.maxAttempts.ToString(), job.runAtMs.ToString(), job.uniqueKey,
+		job.uniqueTtlMs.ToString(), job.createdAtMs.ToString(), job.updatedAtMs.ToString(),
+		job.lastError,
+	]
+	let sb = StringBuilder.New()
+	for f in fields {
+		sb.AppendI64(f.Len())
+		sb.AppendByte(b':')
+		sb.Append(f)
+		sb.AppendByte(b';')
+	}
+	sb.Build()
+}
+
+fun ParseI64OrZero(s: String) -> I64 {
+	match redis.ParseStrictI64(s) {
+		.Some(v) => v
+		.None => 0
+	}
+}
+
+fun JobFieldDecode(raw: String) -> ?Job {
+	let fields: List[String] = []
+	let n = raw.Len()
+	var i = 0
+	for i < n {
+		var colon = i
+		for colon < n && raw.ByteAt(colon) != b':' {
+			colon += 1
+		}
+		if colon >= n {
+			return .None
+		}
+		let len = match redis.ParseStrictI64(raw.Slice(i, colon)) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let valStart = colon + 1
+		let valEnd = valStart + len
+		if len < 0 || valEnd > n {
+			return .None
+		}
+		fields.Push(raw.Slice(valStart, valEnd))
+		i = valEnd
+		if i < n && raw.ByteAt(i) == b';' {
+			i += 1
+		}
+	}
+	if fields.Len() < 14 {
+		return .None
+	}
+	.Some(Job{
+		id: fields[0]
+		queue: fields[1]
+		kind: fields[2]
+		payload: fields[3]
+		priority: ParseI64OrZero(fields[4])
+		state: ParseJobState(fields[5])
+		attempts: ParseI64OrZero(fields[6])
+		maxAttempts: ParseI64OrZero(fields[7])
+		runAtMs: ParseI64OrZero(fields[8])
+		uniqueKey: fields[9]
+		uniqueTtlMs: ParseI64OrZero(fields[10])
+		createdAtMs: ParseI64OrZero(fields[11])
+		updatedAtMs: ParseI64OrZero(fields[12])
+		lastError: fields[13]
+	})
+}
+
+fun RedisValAsString(v: ^redis.Value) -> ?String {
+	match *v {
+		.BulkString(s) => .Some(s)
+		.SimpleString(s) => .Some(s)
+		_ => .None
+	}
+}
+
+fun RedisValAsArray(v: ^redis.Value) -> List[String] {
+	let out: List[String] = []
+	match *v {
+		.Array(items) => {
+			for item in items {
+				if let .Some(s) = RedisValAsString(item) {
+					out.Push(s)
+				}
+			}
+		}
+		_ => {}
+	}
+	out
+}
+
+/// Redis-backed `JobBroker` protocol adapter using `lin-community/redis` RESP2 commands.
+pub struct RedisBroker {
+	cfg: RedisBrokerConfig
+	exec: dyn RedisCommandExec
+	lock: sync.RwLock[RedisBrokerState]
+}
+
+def RedisBroker {
+	pub fun New(cfg: RedisBrokerConfig, exec: dyn RedisCommandExec) -> RedisBroker {
+		RedisBroker{
+			cfg: cfg
+			exec: exec
+			lock: sync.RwLock[RedisBrokerState].New(RedisBrokerState{
+				nextSeq: 0
+				weightedCursor: 0
+				enqueued: 0
+				completed: 0
+				retried: 0
+				deadLettered: 0
+				deduplicated: 0
+			})
+		}
+	}
+
+	fun KeyJobsHash(self) -> String {
+		self.cfg.keyPrefix + ":jobs"
+	}
+
+	fun KeyQueueZset(self, queue: String) -> String {
+		self.cfg.keyPrefix + ":q:" + queue
+	}
+
+	fun KeyScheduledZset(self) -> String {
+		self.cfg.keyPrefix + ":scheduled"
+	}
+
+	fun KeyDlqList(self) -> String {
+		self.cfg.keyPrefix + ":dlq"
+	}
+
+	fun KeyUniqueLock(self, uniqueKey: String) -> String {
+		self.cfg.keyPrefix + ":uniq:" + uniqueKey
+	}
+
+	/// Encodes a RESP2 `SET <uniqKey> <jobId> PX <ttl> NX` wire frame via `redis.EncodeCommand`.
+	pub fun BuildDedupWireCommand(self, uniqueKey: String, jobId: String, ttlMs: I64) -> String {
+		redis.EncodeCommand(["SET", self.KeyUniqueLock(uniqueKey), jobId, "PX", ttlMs.ToString(), "NX"])
+	}
+
+	/// Encodes a RESP2 `HSET` + `ZADD` wire payload for enqueuing a job.
+	pub fun BuildEnqueueWireCommand(self, job: Job) -> String {
+		let hset = redis.EncodeCommand(["HSET", self.KeyJobsHash(), job.id, JobFieldEncode(job)])
+		let zadd = if job.state == .Scheduled {
+			redis.EncodeCommand(["ZADD", self.KeyScheduledZset(), job.runAtMs.ToString(), job.id])
+		} else {
+			// Negative priority score so ZRANGE ascending pops highest priority first.
+			redis.EncodeCommand(["ZADD", self.KeyQueueZset(job.queue), (-job.priority).ToString(), job.id])
+		}
+		hset + zadd
+	}
+}
+
+def RedisBroker: JobBroker {
+	pub fun Enqueue(self, job: Job, nowMs: I64) -> Job ! JobError {
+		try job.Validate()
+		var stored = job
+		if stored.id.Len() == 0 {
+			var g = self.lock.Write()
+			let st = g.Get()
+			st.nextSeq = st.nextSeq + 1
+			stored.id = "rjob-" + st.nextSeq.ToString()
+			g.Unlock()
+		}
+		if stored.createdAtMs == 0 {
+			stored.createdAtMs = nowMs
+		}
+		stored.updatedAtMs = nowMs
+
+		// Acquire UniqueKey TTL dedup lock via `SET key id PX ttl NX`.
+		if stored.uniqueKey.Len() > 0 {
+			let ttl = if stored.uniqueTtlMs > 0 {
+				stored.uniqueTtlMs
+			} else {
+				60000
+			}
+			let lockResp = try self.exec.Execute(["SET", self.KeyUniqueLock(stored.uniqueKey), stored.id, "PX", ttl.ToString(), "NX"])
+			match *lockResp {
+				.Null => {
+					var g = self.lock.Write()
+					g.Get().deduplicated = g.Get().deduplicated + 1
+					g.Unlock()
+					return .Err(JobError.New(.DuplicateJob, "redis uniqueKey lock active: " + stored.uniqueKey))
+				}
+				.SimpleError(msg) => return .Err(JobError.New(.BrokerError, msg))
+				_ => {}
+			}
+		}
+
+		let isDelayed = stored.runAtMs > nowMs
+		stored.state = if isDelayed { .Scheduled } else { .Pending }
+
+		_ = try self.exec.Execute(["HSET", self.KeyJobsHash(), stored.id, JobFieldEncode(stored)])
+		if isDelayed {
+			_ = try self.exec.Execute(["ZADD", self.KeyScheduledZset(), stored.runAtMs.ToString(), stored.id])
+		} else {
+			_ = try self.exec.Execute(["ZADD", self.KeyQueueZset(stored.queue), (-stored.priority).ToString(), stored.id])
+		}
+
+		var g = self.lock.Write()
+		g.Get().enqueued = g.Get().enqueued + 1
+		g.Unlock()
+		.Ok(stored)
+	}
+
+	pub fun PromoteScheduled(self, nowMs: I64) -> I64 ! JobError {
+		let dueVal = try self.exec.Execute(["ZRANGEBYSCORE", self.KeyScheduledZset(), "-inf", nowMs.ToString()])
+		let dueIds = RedisValAsArray(dueVal)
+		var promoted: I64 = 0
+		for id in dueIds {
+			_ = try self.exec.Execute(["ZREM", self.KeyScheduledZset(), id])
+			let rawVal = try self.exec.Execute(["HGET", self.KeyJobsHash(), id])
+			if let .Some(raw) = RedisValAsString(rawVal) {
+				if let .Some(j) = JobFieldDecode(raw) {
+					var ready = j
+					ready.state = .Pending
+					ready.updatedAtMs = nowMs
+					_ = try self.exec.Execute(["HSET", self.KeyJobsHash(), id, JobFieldEncode(ready)])
+					_ = try self.exec.Execute(["ZADD", self.KeyQueueZset(ready.queue), (-ready.priority).ToString(), id])
+					promoted += 1
+				}
+			}
+		}
+		.Ok(promoted)
+	}
+
+	pub fun Dequeue(self, queues: List[QueueWeight], mode: QueueScheduleMode, nowMs: I64) -> ?Job ! JobError {
+		if queues.Len() == 0 {
+			return .Ok(.None)
+		}
+		_ = try self.PromoteScheduled(nowMs)
+
+		let candidateQueues: List[String] = []
+		match mode {
+			.StrictPriority => {
+				for q in SortQueuesByWeightDesc(queues) {
+					candidateQueues.Push(q.queue)
+				}
+			}
+			.WeightedPriority => {
+				let slots = BuildWeightedSlots(queues)
+				if slots.Len() > 0 {
+					var g = self.lock.Write()
+					let start = g.Get().weightedCursor % slots.Len()
+					g.Get().weightedCursor = (start + 1) % slots.Len()
+					g.Unlock()
+					var i = 0
+					for i < slots.Len() {
+						candidateQueues.Push(slots[(start + i) % slots.Len()])
+						i += 1
+					}
+				}
+			}
+		}
+
+		for qName in candidateQueues {
+			let qKey = self.KeyQueueZset(qName)
+			let topVal = try self.exec.Execute(["ZRANGE", qKey, "0", "0"])
+			let ids = RedisValAsArray(topVal)
+			if ids.Len() > 0 {
+				let id = ids[0]
+				_ = try self.exec.Execute(["ZREM", qKey, id])
+				let rawVal = try self.exec.Execute(["HGET", self.KeyJobsHash(), id])
+				if let .Some(raw) = RedisValAsString(rawVal) {
+					if let .Some(j) = JobFieldDecode(raw) {
+						var running = j
+						running.state = .Running
+						running.attempts = running.attempts + 1
+						running.updatedAtMs = nowMs
+						_ = try self.exec.Execute(["HSET", self.KeyJobsHash(), id, JobFieldEncode(running)])
+						return .Ok(.Some(running))
+					}
+				}
+			}
+		}
+		.Ok(.None)
+	}
+
+	pub fun Ack(self, jobId: String, nowMs: I64) -> Unit ! JobError {
+		let rawVal = try self.exec.Execute(["HGET", self.KeyJobsHash(), jobId])
+		let raw = match RedisValAsString(rawVal) {
+			.Some(s) => s
+			.None => return .Err(JobError.New(.NotFound, "redis job not found: " + jobId))
+		}
+		let j = match JobFieldDecode(raw) {
+			.Some(decoded) => decoded
+			.None => return .Err(JobError.New(.BrokerError, "corrupt redis job record: " + jobId))
+		}
+		var done = j
+		done.state = .Completed
+		done.updatedAtMs = nowMs
+		_ = try self.exec.Execute(["HSET", self.KeyJobsHash(), jobId, JobFieldEncode(done)])
+		var g = self.lock.Write()
+		g.Get().completed = g.Get().completed + 1
+		g.Unlock()
+		.Ok(.())
+	}
+
+	pub fun Nack(self, jobId: String, errMsg: String, retryDelayMs: I64, nowMs: I64) -> JobState ! JobError {
+		let rawVal = try self.exec.Execute(["HGET", self.KeyJobsHash(), jobId])
+		let raw = match RedisValAsString(rawVal) {
+			.Some(s) => s
+			.None => return .Err(JobError.New(.NotFound, "redis job not found: " + jobId))
+		}
+		let j = match JobFieldDecode(raw) {
+			.Some(decoded) => decoded
+			.None => return .Err(JobError.New(.BrokerError, "corrupt redis job record: " + jobId))
+		}
+		var updated = j
+		updated.lastError = errMsg
+		updated.updatedAtMs = nowMs
+		if updated.attempts < updated.maxAttempts {
+			updated.state = .Retrying
+			updated.runAtMs = nowMs + (if retryDelayMs > 0 { retryDelayMs } else { 0 })
+			_ = try self.exec.Execute(["HSET", self.KeyJobsHash(), jobId, JobFieldEncode(updated)])
+			_ = try self.exec.Execute(["ZADD", self.KeyScheduledZset(), updated.runAtMs.ToString(), jobId])
+			var g = self.lock.Write()
+			g.Get().retried = g.Get().retried + 1
+			g.Unlock()
+			return .Ok(.Retrying)
+		}
+		updated.state = .Dead
+		_ = try self.exec.Execute(["HSET", self.KeyJobsHash(), jobId, JobFieldEncode(updated)])
+		_ = try self.exec.Execute(["RPUSH", self.KeyDlqList(), jobId])
+		var g = self.lock.Write()
+		g.Get().deadLettered = g.Get().deadLettered + 1
+		g.Unlock()
+		.Ok(.Dead)
+	}
+
+	pub fun InspectDlq(self, limit: I64) -> List[Job] ! JobError {
+		let endIdx = if limit > 0 {
+			(limit - 1).ToString()
+		} else {
+			"-1"
+		}
+		let idsVal = try self.exec.Execute(["LRANGE", self.KeyDlqList(), "0", endIdx])
+		let ids = RedisValAsArray(idsVal)
+		let out: List[Job] = []
+		for id in ids {
+			let rawVal = try self.exec.Execute(["HGET", self.KeyJobsHash(), id])
+			if let .Some(raw) = RedisValAsString(rawVal) {
+				if let .Some(j) = JobFieldDecode(raw) {
+					out.Push(j)
+				}
+			}
+		}
+		.Ok(out)
+	}
+
+	pub fun ReplayDlq(self, jobId: String, nowMs: I64) -> Job ! JobError {
+		_ = try self.exec.Execute(["LREM", self.KeyDlqList(), "1", jobId])
+		let rawVal = try self.exec.Execute(["HGET", self.KeyJobsHash(), jobId])
+		let raw = match RedisValAsString(rawVal) {
+			.Some(s) => s
+			.None => return .Err(JobError.New(.NotFound, "redis DLQ job not found: " + jobId))
+		}
+		let j = match JobFieldDecode(raw) {
+			.Some(decoded) => decoded
+			.None => return .Err(JobError.New(.BrokerError, "corrupt redis job record"))
+		}
+		var replayed = j
+		replayed.state = .Pending
+		replayed.attempts = 0
+		replayed.runAtMs = nowMs
+		replayed.lastError = ""
+		replayed.updatedAtMs = nowMs
+		_ = try self.exec.Execute(["HSET", self.KeyJobsHash(), jobId, JobFieldEncode(replayed)])
+		_ = try self.exec.Execute(["ZADD", self.KeyQueueZset(replayed.queue), (-replayed.priority).ToString(), jobId])
+		.Ok(replayed)
+	}
+
+	pub fun PurgeDlq(self) -> I64 ! JobError {
+		let lenVal = try self.exec.Execute(["LLEN", self.KeyDlqList()])
+		let cnt = match *lenVal {
+			.Integer(n) => n
+			_ => 0
+		}
+		_ = try self.exec.Execute(["DEL", self.KeyDlqList()])
+		.Ok(cnt)
+	}
+
+	pub fun GetJob(self, jobId: String) -> ?Job ! JobError {
+		let rawVal = try self.exec.Execute(["HGET", self.KeyJobsHash(), jobId])
+		match RedisValAsString(rawVal) {
+			.Some(raw) => .Ok(JobFieldDecode(raw))
+			.None => .Ok(.None)
+		}
+	}
+
+	pub fun Stats(self, nowMs: I64) -> QueueStats ! JobError {
+		_ = nowMs
+		let schedVal = try self.exec.Execute(["ZCARD", self.KeyScheduledZset()])
+		let dlqVal = try self.exec.Execute(["LLEN", self.KeyDlqList()])
+		let scheduled = match *schedVal {
+			.Integer(n) => n
+			_ => 0
+		}
+		let dead = match *dlqVal {
+			.Integer(n) => n
+			_ => 0
+		}
+		var g = self.lock.Read()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		.Ok(QueueStats{
+			enqueued: st.enqueued
+			completed: st.completed
+			retried: st.retried
+			deadLettered: st.deadLettered
+			deduplicated: st.deduplicated
+			pending: 0
+			scheduled: scheduled
+			running: 0
+			dead: dead
+			perQueuePending: [:]
+		})
+	}
+}

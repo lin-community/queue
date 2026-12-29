@@ -1,0 +1,50 @@
+//! Error types for `job-queue`.
+
+/// Categorized error kinds for job queuing, deduplication, cron scheduling, broker IO, and worker execution.
+pub enum JobErrorKind {
+	InvalidConfig
+	InvalidJob
+	DuplicateJob
+	NotFound
+	QueueFull
+	InvalidCron
+	BrokerError
+	HandlerNotFound
+	HandlerFailed
+	Shutdown
+}
+
+def JobErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "InvalidConfig"
+			.InvalidJob => "InvalidJob"
+			.DuplicateJob => "DuplicateJob"
+			.NotFound => "NotFound"
+			.QueueFull => "QueueFull"
+			.InvalidCron => "InvalidCron"
+			.BrokerError => "BrokerError"
+			.HandlerNotFound => "HandlerNotFound"
+			.HandlerFailed => "HandlerFailed"
+			.Shutdown => "Shutdown"
+		}
+	}
+}
+
+/// Structured job queue error.
+pub struct JobError {
+	pub kind: JobErrorKind
+	pub message: String
+}
+
+def JobError {
+	pub fun New(kind: JobErrorKind, message: String) -> JobError {
+		JobError{ kind: kind; message: message }
+	}
+}
+
+def JobError: ToString {
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}

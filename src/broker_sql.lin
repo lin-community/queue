@@ -1,0 +1,443 @@
+//! Parameterized SQL `JobBroker` protocol adapter backed by `lin-community/db`.
+
+import db
+import std.strings
+import std.sync
+
+/// Configuration for `SqlBroker`.
+pub struct SqlBrokerConfig {
+	pub tablePrefix: String = "jobq_"
+}
+
+struct SqlBrokerMeta {
+	nextSeq: I64
+	weightedCursor: I64
+	enqueued: I64
+	completed: I64
+	retried: I64
+	deadLettered: I64
+	deduplicated: I64
+}
+
+fun ValidateTablePrefix(pfx: String) -> String {
+	if pfx.Len() == 0 {
+		return "jobq_"
+	}
+	var i = 0
+	for i < pfx.Len() {
+		let b = pfx.ByteAt(i)
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+		if !ok {
+			return "jobq_"
+		}
+		i += 1
+	}
+	pfx
+}
+
+/// SQL-backed `JobBroker` adapter executing strictly parameterized queries via `db.Database`.
+pub struct SqlBroker {
+	database: db.Database
+	tablePrefix: String
+	metaLock: sync.RwLock[SqlBrokerMeta]
+}
+
+def SqlBroker {
+	pub fun New(database: db.Database, cfg: SqlBrokerConfig) -> SqlBroker {
+		SqlBroker{
+			database: database
+			tablePrefix: ValidateTablePrefix(cfg.tablePrefix)
+			metaLock: sync.RwLock[SqlBrokerMeta].New(SqlBrokerMeta{
+				nextSeq: 0
+				weightedCursor: 0
+				enqueued: 0
+				completed: 0
+				retried: 0
+				deadLettered: 0
+				deduplicated: 0
+			})
+		}
+	}
+
+	fun JobsTable(self) -> String {
+		self.tablePrefix + "jobs"
+	}
+
+	fun LocksTable(self) -> String {
+		self.tablePrefix + "unique_locks"
+	}
+
+	fun Placeholder(self, idx: I64) -> String {
+		match self.database.Dialect() {
+			.Postgres => "$" + idx.ToString()
+			_ => "?"
+		}
+	}
+
+	/// Returns dialect-compatible DDL statements to create the job queue tables and indexes.
+	pub fun SchemaDdl(self) -> List[String] {
+		let jt = self.JobsTable()
+		let lt = self.LocksTable()
+		[
+			"CREATE TABLE IF NOT EXISTS " + jt +
+				" (id TEXT PRIMARY KEY, queue TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, priority BIGINT NOT NULL DEFAULT 0, state TEXT NOT NULL, attempts BIGINT NOT NULL DEFAULT 0, max_attempts BIGINT NOT NULL DEFAULT 3, run_at_ms BIGINT NOT NULL DEFAULT 0, unique_key TEXT NOT NULL DEFAULT '', unique_ttl_ms BIGINT NOT NULL DEFAULT 0, created_at_ms BIGINT NOT NULL DEFAULT 0, updated_at_ms BIGINT NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '')",
+			"CREATE INDEX IF NOT EXISTS idx_" + jt + "_ready ON " + jt +
+				" (queue, state, priority DESC, created_at_ms ASC)",
+			"CREATE INDEX IF NOT EXISTS idx_" + jt + "_sched ON " + jt + " (state, run_at_ms ASC)",
+			"CREATE TABLE IF NOT EXISTS " + lt +
+				" (unique_key TEXT PRIMARY KEY, job_id TEXT NOT NULL, expires_at_ms BIGINT NOT NULL)",
+		]
+	}
+
+	fun DecodeJobRow(self, row: db.Row) -> Job ! JobError {
+		let id = match row.GetStr("id") {
+			.Ok(v) => v
+			.Err(e) => return .Err(JobError.New(.BrokerError, "sql row missing id: " + e.ToString()))
+		}
+		let queue = match row.GetStr("queue") {
+			.Ok(v) => v
+			.Err(_) => "default"
+		}
+		let kind = match row.GetStr("kind") {
+			.Ok(v) => v
+			.Err(e) => return .Err(JobError.New(.BrokerError, "sql row missing kind: " + e.ToString()))
+		}
+		let payload = match row.GetStr("payload") {
+			.Ok(v) => v
+			.Err(_) => ""
+		}
+		let priority = match row.GetInt("priority") {
+			.Ok(v) => v
+			.Err(_) => 0
+		}
+		let stateStr = match row.GetStr("state") {
+			.Ok(v) => v
+			.Err(_) => "pending"
+		}
+		let attempts = match row.GetInt("attempts") {
+			.Ok(v) => v
+			.Err(_) => 0
+		}
+		let maxAttempts = match row.GetInt("max_attempts") {
+			.Ok(v) => v
+			.Err(_) => 3
+		}
+		let runAtMs = match row.GetInt("run_at_ms") {
+			.Ok(v) => v
+			.Err(_) => 0
+		}
+		let uniqueKey = match row.GetStr("unique_key") {
+			.Ok(v) => v
+			.Err(_) => ""
+		}
+		let uniqueTtlMs = match row.GetInt("unique_ttl_ms") {
+			.Ok(v) => v
+			.Err(_) => 0
+		}
+		let createdAtMs = match row.GetInt("created_at_ms") {
+			.Ok(v) => v
+			.Err(_) => 0
+		}
+		let updatedAtMs = match row.GetInt("updated_at_ms") {
+			.Ok(v) => v
+			.Err(_) => 0
+		}
+		let lastError = match row.GetStr("last_error") {
+			.Ok(v) => v
+			.Err(_) => ""
+		}
+		.Ok(Job{
+			id: id
+			queue: queue
+			kind: kind
+			payload: payload
+			priority: priority
+			state: ParseJobState(stateStr)
+			attempts: attempts
+			maxAttempts: maxAttempts
+			runAtMs: runAtMs
+			uniqueKey: uniqueKey
+			uniqueTtlMs: uniqueTtlMs
+			createdAtMs: createdAtMs
+			updatedAtMs: updatedAtMs
+			lastError: lastError
+		})
+	}
+}
+
+def SqlBroker: JobBroker {
+	pub fun Enqueue(self, job: Job, nowMs: I64) -> Job ! JobError {
+		try job.Validate()
+		var stored = job
+		if stored.id.Len() == 0 {
+			var g = self.metaLock.Write()
+			g.Get().nextSeq = g.Get().nextSeq + 1
+			stored.id = "sjob-" + g.Get().nextSeq.ToString()
+			g.Unlock()
+		}
+		if stored.createdAtMs == 0 {
+			stored.createdAtMs = nowMs
+		}
+		stored.updatedAtMs = nowMs
+		stored.state = if stored.runAtMs > nowMs {
+			.Scheduled
+		} else {
+			.Pending
+		}
+
+		if stored.uniqueKey.Len() > 0 {
+			let checkSql = "SELECT expires_at_ms FROM " + self.LocksTable() + " WHERE unique_key = " +
+				self.Placeholder(1)
+			let lockRes = match self.database.Query(checkSql, [.Text(stored.uniqueKey)]) {
+				.Ok(r) => r
+				.Err(e) => return .Err(JobError.New(.BrokerError, "sql unique check failed: " + e.ToString()))
+			}
+			if lockRes.rows.Len() > 0 {
+				let expMs = match lockRes.rows[0].GetInt("expires_at_ms") {
+					.Ok(v) => v
+					.Err(_) => 0
+				}
+				if expMs > nowMs {
+					var g = self.metaLock.Write()
+					g.Get().deduplicated = g.Get().deduplicated + 1
+					g.Unlock()
+					return .Err(JobError.New(.DuplicateJob, "sql uniqueKey lock active: " + stored.uniqueKey))
+				}
+			}
+			let ttl = if stored.uniqueTtlMs > 0 {
+				stored.uniqueTtlMs
+			} else {
+				60000
+			}
+			let delSql = "DELETE FROM " + self.LocksTable() + " WHERE unique_key = " + self.Placeholder(1)
+			_ = match self.database.Exec(delSql, [.Text(stored.uniqueKey)]) {
+				.Ok(r) => r
+				.Err(e) => return .Err(JobError.New(.BrokerError, "sql unique cleanup failed: " + e.ToString()))
+			}
+			let insLockSql = "INSERT INTO " + self.LocksTable() +
+				" (unique_key, job_id, expires_at_ms) VALUES (" + self.Placeholder(1) + ", " +
+				self.Placeholder(2) + ", " + self.Placeholder(3) + ")"
+			_ = match self.database.Exec(insLockSql, [.Text(stored.uniqueKey), .Text(stored.id), .Int(nowMs + ttl)]) {
+				.Ok(r) => r
+				.Err(e) => return .Err(JobError.New(.BrokerError, "sql unique insert failed: " + e.ToString()))
+			}
+		}
+
+		let insSql = "INSERT INTO " + self.JobsTable() +
+			" (id, queue, kind, payload, priority, state, attempts, max_attempts, run_at_ms, unique_key, unique_ttl_ms, created_at_ms, updated_at_ms, last_error) VALUES (" +
+			self.Placeholder(1) + ", " + self.Placeholder(2) + ", " + self.Placeholder(3) + ", " +
+			self.Placeholder(4) + ", " + self.Placeholder(5) + ", " + self.Placeholder(6) + ", " +
+			self.Placeholder(7) + ", " + self.Placeholder(8) + ", " + self.Placeholder(9) + ", " +
+			self.Placeholder(10) + ", " + self.Placeholder(11) + ", " + self.Placeholder(12) +
+			", " + self.Placeholder(13) + ", " + self.Placeholder(14) + ")"
+		let params: List[db.DbValue] = [
+			.Text(stored.id), .Text(stored.queue), .Text(stored.kind), .Text(stored.payload),
+			.Int(stored.priority), .Text(stored.state.ToString()), .Int(stored.attempts),
+			.Int(stored.maxAttempts), .Int(stored.runAtMs), .Text(stored.uniqueKey),
+			.Int(stored.uniqueTtlMs), .Int(stored.createdAtMs), .Int(stored.updatedAtMs),
+			.Text(stored.lastError),
+		]
+		match self.database.Exec(insSql, params) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(JobError.New(.BrokerError, "sql enqueue failed: " + e.ToString()))
+		}
+		var g = self.metaLock.Write()
+		g.Get().enqueued = g.Get().enqueued + 1
+		g.Unlock()
+		.Ok(stored)
+	}
+
+	pub fun PromoteScheduled(self, nowMs: I64) -> I64 ! JobError {
+		let sql = "UPDATE " + self.JobsTable() + " SET state = 'pending', updated_at_ms = " +
+			self.Placeholder(1) + " WHERE state IN ('scheduled', 'retrying') AND run_at_ms <= " +
+			self.Placeholder(2)
+		match self.database.Exec(sql, [.Int(nowMs), .Int(nowMs)]) {
+			.Ok(res) => .Ok(res.rowsAffected)
+			.Err(e) => .Err(JobError.New(.BrokerError, "sql promote failed: " + e.ToString()))
+		}
+	}
+
+	pub fun Dequeue(self, queues: List[QueueWeight], mode: QueueScheduleMode, nowMs: I64) -> ?Job ! JobError {
+		if queues.Len() == 0 {
+			return .Ok(.None)
+		}
+		let orderedQueues: List[String] = []
+		match mode {
+			.StrictPriority => {
+				for q in SortQueuesByWeightDesc(queues) {
+					orderedQueues.Push(q.queue)
+				}
+			}
+			.WeightedPriority => {
+				let slots = BuildWeightedSlots(queues)
+				if slots.Len() > 0 {
+					var g = self.metaLock.Write()
+					let start = g.Get().weightedCursor % slots.Len()
+					g.Get().weightedCursor = (start + 1) % slots.Len()
+					g.Unlock()
+					var i = 0
+					for i < slots.Len() {
+						orderedQueues.Push(slots[(start + i) % slots.Len()])
+						i += 1
+					}
+				}
+			}
+		}
+
+		for qName in orderedQueues {
+			let selSql = "SELECT id, queue, kind, payload, priority, state, attempts, max_attempts, run_at_ms, unique_key, unique_ttl_ms, created_at_ms, updated_at_ms, last_error FROM " +
+				self.JobsTable() + " WHERE queue = " + self.Placeholder(1) +
+				" AND state = 'pending' ORDER BY priority DESC, created_at_ms ASC LIMIT 1"
+			let qRes = match self.database.Query(selSql, [.Text(qName)]) {
+				.Ok(r) => r
+				.Err(e) => return .Err(JobError.New(.BrokerError, "sql dequeue select failed: " + e.ToString()))
+			}
+			if qRes.rows.Len() > 0 {
+				var job = try self.DecodeJobRow(qRes.rows[0])
+				job.state = .Running
+				job.attempts = job.attempts + 1
+				job.updatedAtMs = nowMs
+				let updSql = "UPDATE " + self.JobsTable() + " SET state = 'running', attempts = " +
+					self.Placeholder(1) + ", updated_at_ms = " + self.Placeholder(2) +
+					" WHERE id = " + self.Placeholder(3)
+				match self.database.Exec(updSql, [.Int(job.attempts), .Int(nowMs), .Text(job.id)]) {
+					.Ok(_) => return .Ok(.Some(job))
+					.Err(e) => return .Err(JobError.New(.BrokerError, "sql dequeue claim failed: " + e.ToString()))
+				}
+			}
+		}
+		.Ok(.None)
+	}
+
+	pub fun Ack(self, jobId: String, nowMs: I64) -> Unit ! JobError {
+		let sql = "UPDATE " + self.JobsTable() + " SET state = 'completed', updated_at_ms = " +
+			self.Placeholder(1) + " WHERE id = " + self.Placeholder(2)
+		match self.database.Exec(sql, [.Int(nowMs), .Text(jobId)]) {
+			.Ok(_) => {
+				var g = self.metaLock.Write()
+				g.Get().completed = g.Get().completed + 1
+				g.Unlock()
+				.Ok(.())
+			}
+			.Err(e) => .Err(JobError.New(.BrokerError, "sql ack failed: " + e.ToString()))
+		}
+	}
+
+	pub fun Nack(self, jobId: String, errMsg: String, retryDelayMs: I64, nowMs: I64) -> JobState ! JobError {
+		let maybeJob = try self.GetJob(jobId)
+		let j = match maybeJob {
+			.Some(v) => v
+			.None => return .Err(JobError.New(.NotFound, "sql job not found: " + jobId))
+		}
+		let nextState = if j.attempts < j.maxAttempts {
+			JobState.Retrying
+		} else {
+			JobState.Dead
+		}
+		let nextRun = if nextState == .Retrying {
+			nowMs + (if retryDelayMs > 0 { retryDelayMs } else { 0 })
+		} else {
+			j.runAtMs
+		}
+		let sql = "UPDATE " + self.JobsTable() + " SET state = " + self.Placeholder(1) +
+			", last_error = " + self.Placeholder(2) + ", run_at_ms = " + self.Placeholder(3) +
+			", updated_at_ms = " + self.Placeholder(4) + " WHERE id = " + self.Placeholder(5)
+		match self.database.Exec(sql, [.Text(nextState.ToString()), .Text(errMsg), .Int(nextRun), .Int(nowMs), .Text(jobId)]) {
+			.Ok(_) => {
+				var g = self.metaLock.Write()
+				if nextState == .Retrying {
+					g.Get().retried = g.Get().retried + 1
+				} else {
+					g.Get().deadLettered = g.Get().deadLettered + 1
+				}
+				g.Unlock()
+				.Ok(nextState)
+			}
+			.Err(e) => .Err(JobError.New(.BrokerError, "sql nack failed: " + e.ToString()))
+		}
+	}
+
+	pub fun InspectDlq(self, limit: I64) -> List[Job] ! JobError {
+		let cap = if limit > 0 { limit } else { 100 }
+		let sql = "SELECT id, queue, kind, payload, priority, state, attempts, max_attempts, run_at_ms, unique_key, unique_ttl_ms, created_at_ms, updated_at_ms, last_error FROM " +
+			self.JobsTable() + " WHERE state = 'dead' ORDER BY updated_at_ms DESC LIMIT " +
+			self.Placeholder(1)
+		let qRes = match self.database.Query(sql, [.Int(cap)]) {
+			.Ok(r) => r
+			.Err(e) => return .Err(JobError.New(.BrokerError, "sql inspect dlq failed: " + e.ToString()))
+		}
+		let out: List[Job] = []
+		for row in qRes.rows {
+			let j = try self.DecodeJobRow(row)
+			out.Push(j)
+		}
+		.Ok(out)
+	}
+
+	pub fun ReplayDlq(self, jobId: String, nowMs: I64) -> Job ! JobError {
+		let maybeJob = try self.GetJob(jobId)
+		let j = match maybeJob {
+			.Some(v) => v
+			.None => return .Err(JobError.New(.NotFound, "sql DLQ job not found: " + jobId))
+		}
+		let sql = "UPDATE " + self.JobsTable() +
+			" SET state = 'pending', attempts = 0, last_error = '', run_at_ms = " +
+			self.Placeholder(1) + ", updated_at_ms = " + self.Placeholder(2) + " WHERE id = " +
+			self.Placeholder(3)
+		match self.database.Exec(sql, [.Int(nowMs), .Int(nowMs), .Text(jobId)]) {
+			.Ok(_) => {
+				var replayed = j
+				replayed.state = .Pending
+				replayed.attempts = 0
+				replayed.lastError = ""
+				replayed.runAtMs = nowMs
+				replayed.updatedAtMs = nowMs
+				.Ok(replayed)
+			}
+			.Err(e) => .Err(JobError.New(.BrokerError, "sql replay dlq failed: " + e.ToString()))
+		}
+	}
+
+	pub fun PurgeDlq(self) -> I64 ! JobError {
+		let sql = "DELETE FROM " + self.JobsTable() + " WHERE state = 'dead'"
+		match self.database.Exec(sql, []) {
+			.Ok(res) => .Ok(res.rowsAffected)
+			.Err(e) => .Err(JobError.New(.BrokerError, "sql purge dlq failed: " + e.ToString()))
+		}
+	}
+
+	pub fun GetJob(self, jobId: String) -> ?Job ! JobError {
+		let sql = "SELECT id, queue, kind, payload, priority, state, attempts, max_attempts, run_at_ms, unique_key, unique_ttl_ms, created_at_ms, updated_at_ms, last_error FROM " +
+			self.JobsTable() + " WHERE id = " + self.Placeholder(1) + " LIMIT 1"
+		let qRes = match self.database.Query(sql, [.Text(jobId)]) {
+			.Ok(r) => r
+			.Err(e) => return .Err(JobError.New(.BrokerError, "sql get job failed: " + e.ToString()))
+		}
+		if qRes.rows.Len() == 0 {
+			return .Ok(.None)
+		}
+		let j = try self.DecodeJobRow(qRes.rows[0])
+		.Ok(.Some(j))
+	}
+
+	pub fun Stats(self, nowMs: I64) -> QueueStats ! JobError {
+		_ = nowMs
+		var g = self.metaLock.Read()
+		defer {
+			g.Unlock()
+		}
+		let st = g.Get()
+		.Ok(QueueStats{
+			enqueued: st.enqueued
+			completed: st.completed
+			retried: st.retried
+			deadLettered: st.deadLettered
+			deduplicated: st.deduplicated
+			pending: 0
+			scheduled: 0
+			running: 0
+			dead: 0
+			perQueuePending: [:]
+		})
+	}
+}

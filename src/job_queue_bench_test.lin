@@ -1,0 +1,66 @@
+//! Micro-benchmarks for `job-queue` MemoryBroker throughput, Redis RESP2 wire encoding, and Prometheus formatting.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchJobQueueMemoryEnqueueDequeueAck(b: ^testing.Bench) {
+	let broker = MemoryBroker.New()
+	let queues: List[QueueWeight] = [
+		QueueWeight{ queue: "critical"; weight: 3 },
+		QueueWeight{ queue: "default"; weight: 1 },
+	]
+	let nowMs: I64 = 1700000000000
+	b.Iter { =>
+		let enq = match broker.Enqueue(Job{ queue: "critical"; kind: "notify"; priority: 5 }, nowMs) {
+			.Ok(j) => j.id
+			.Err(_) => ""
+		}
+		if let .Ok(.Some(dq)) = broker.Dequeue(queues, .WeightedPriority, nowMs) {
+			_ = broker.Ack(dq.id, nowMs)
+		}
+		b.Keep(enq.Len())
+	}
+}
+
+@Bench
+fun BenchJobQueueRedisWireEncode(b: ^testing.Bench) {
+	let exec = MockRedisExec.New()
+	let rb = RedisBroker.New(RedisBrokerConfig{ keyPrefix: "jobq" }, exec)
+	let sample = Job{
+		id: "job-bench-1"
+		queue: "emails"
+		kind: "send_mail"
+		payload: #"{"to":"user@example.com","tpl":"welcome"}"#
+		priority: 10
+		state: .Pending
+		attempts: 0
+		maxAttempts: 3
+	}
+	b.Iter { =>
+		let wire = rb.BuildEnqueueWireCommand(sample)
+		b.Keep(wire.Len())
+	}
+}
+
+@Bench
+fun BenchJobQueuePrometheusStatsFormat(b: ^testing.Bench) {
+	let pq: Map[String, I64] = ["critical": 12, "default": 48, "low": 5]
+	let stats = QueueStats{
+		enqueued: 12000
+		completed: 11850
+		retried: 240
+		deadLettered: 15
+		deduplicated: 330
+		pending: 65
+		scheduled: 18
+		running: 4
+		dead: 15
+		perQueuePending: pq
+	}
+	b.Iter { =>
+		let out = stats.FormatPrometheus("jobq")
+		b.Keep(out.Len())
+	}
+}
