@@ -1,7 +1,7 @@
 [package]
 name = "queue"
-version = "0.1.2"
-lin = ">=0.22.0-rc.1"
+version = "0.1.3"
+lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin distributed background job queue with JobBroker DIP trait (Memory/Redis/SQL adapters), strict & weighted priority queues, delayed RunAt jobs, cron recurring scheduler, UniqueKey TTL deduplication, exponential backoff retry, DLQ, bounded worker pool, and Prometheus stats."
 description_zh = "纯 Lin 分布式后台任务队列：提供 JobBroker DIP 抽象（Memory/Redis/SQL 适配器）、严格与加权优先级调度、延迟任务、Cron 周期调度、UniqueKey TTL 去重锁、指数退避重试、死信队列（查看/重放/清空）、有界协程工作池与 Prometheus 指标导出。"
