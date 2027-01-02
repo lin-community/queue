@@ -56,10 +56,13 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run optimized tests
+        run: lin test --no-cache --opt speed -v .
 
       - name: Run tests with race detector
         if: runner.os == 'Linux'
@@ -154,8 +157,6 @@ jobs:
           python3 - <<'PY'
           import pathlib, sys
           ALLOWLIST = {
-              "src/broker.lin": 745,
-              "src/broker_redis.lin": 779,
               "src/queue_test.lin": 897,
           }
           bad = []

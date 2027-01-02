@@ -1,0 +1,105 @@
+//! Targeted boundary tests for retry backoff saturation, DLQ replay capacity bounds, and state guards.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.rand
+import std.testing
+
+@Test
+fun TestRetryBackoffSaturationAndDlqCapacityGuards(t: ^testing.Test) {
+	var rng = rand.Rng.FromSeed(42u64)
+
+	// Overflow-safe saturating backoff without jitter.
+	let cfg = RetryConfig{
+		maxAttempts: 5
+		baseDelayMs: 500
+		maxDelayMs: 5000
+		jitter: false
+	}
+	t.Assert(cfg.ComputeDelayMs(0, var rng) == 500)
+	t.Assert(cfg.ComputeDelayMs(1, var rng) == 500)
+	t.Assert(cfg.ComputeDelayMs(2, var rng) == 1000)
+	t.Assert(cfg.ComputeDelayMs(3, var rng) == 2000)
+	t.Assert(cfg.ComputeDelayMs(4, var rng) == 4000)
+	t.Assert(cfg.ComputeDelayMs(5, var rng) == 5000)
+	t.Assert(cfg.ComputeDelayMs(100, var rng) == 5000)
+
+	// Degenerate base/max config normalizes cleanly without panics or zero delays.
+	let deg = RetryConfig{
+		maxAttempts: 3
+		baseDelayMs: 0
+		maxDelayMs: 0
+		jitter: true
+	}
+	t.Assert(deg.ComputeDelayMs(1, var rng) == 1)
+	t.Assert(deg.ComputeDelayMs(50, var rng) == 1)
+
+	// Full jitter stays strictly within [clamped/2, clamped].
+	let jit = RetryConfig{
+		maxAttempts: 4
+		baseDelayMs: 100
+		maxDelayMs: 1000
+		jitter: true
+	}
+	var k: I64 = 0
+	for k < 20 {
+		let d = jit.ComputeDelayMs(3, var rng) // clamped = 400
+		t.Assert(d >= 200 && d <= 400)
+		k += 1
+	}
+
+	// DLQ replay must fail closed with QueueFull when queue capacity is saturated.
+	let broker = MemoryBroker.WithMaxQueueSize(1)
+	let nowMs: I64 = 1700000000000
+	let qList: List[QueueWeight] = [QueueWeight{ queue: "default"; weight: 1 }]
+
+	let j1 = Job{
+		id: "dlq-cap-1"
+		queue: "default"
+		kind: "work"
+		maxAttempts: 1
+	}
+	t.Assert(broker.Enqueue(j1, nowMs).Ok() != .None)
+	let claimed = match broker.Dequeue(qList, .StrictPriority, nowMs) {
+		.Ok(.Some(j)) => j
+		_ => {
+			t.Fail("expected to dequeue dlq-cap-1")
+			return
+		}
+	}
+	match broker.Nack(claimed.id, "fatal", 0, nowMs + 1) {
+		.Ok(st) => t.Assert(st == .Dead)
+		.Err(e) => t.Fail("unexpected nack error: " + e.ToString())
+	}
+
+	// Nack on already-Dead job must fail closed.
+	match broker.Nack(claimed.id, "again", 0, nowMs + 2) {
+		.Ok(_) => t.Fail("expected Nack on Dead job to fail")
+		.Err(e) => t.Assert(e.kind == .InvalidJob)
+	}
+
+	// Fill the single queue slot, then verify ReplayDlq rejects with QueueFull without dropping from DLQ.
+	let j2 = Job{
+		id: "fill-1"
+		queue: "default"
+		kind: "work"
+		maxAttempts: 1
+	}
+	t.Assert(broker.Enqueue(j2, nowMs + 3).Ok() != .None)
+	match broker.ReplayDlq("dlq-cap-1", nowMs + 4) {
+		.Ok(_) => t.Fail("expected ReplayDlq to fail with QueueFull")
+		.Err(e) => t.Assert(e.kind == .QueueFull)
+	}
+	let dlqStill: List[Job] = match broker.InspectDlq(10) {
+		.Ok(xs) => xs
+		.Err(_) => []
+	}
+	t.Assert(dlqStill.Len() == 1 && dlqStill[0].id == "dlq-cap-1")
+
+	// Drain fill-1, then ReplayDlq succeeds cleanly.
+	_ = broker.Dequeue(qList, .StrictPriority, nowMs + 5)
+	match broker.ReplayDlq("dlq-cap-1", nowMs + 6) {
+		.Ok(replayed) => t.Assert(replayed.state == .Pending && replayed.attempts == 0 && replayed.lastError == "")
+		.Err(e) => t.Fail("expected ReplayDlq to succeed after capacity freed: " + e.ToString())
+	}
+}

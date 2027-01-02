@@ -38,12 +38,14 @@ pub struct JobError {
 }
 
 def JobError {
+	@Cold
 	pub fun New(kind: JobErrorKind, message: String) -> JobError {
 		JobError{ kind: kind; message: message }
 	}
 }
 
 def JobError: ToString {
+	@Cold
 	pub fun ToString(self) -> String {
 		self.kind.ToString() + ": " + self.message
 	}

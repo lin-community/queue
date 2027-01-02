@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 Lin 分布式后台任务队列与编排引擎（`v0.1.2`，`Lin >= 0.22.0-rc.1`）：提供可插拔的 `JobBroker` 后端、优先级调度、延迟与 Cron 周期任务、去重锁、死信队列管理、有界并发工作池与 Prometheus 指标导出。
+纯 Lin 分布式后台任务队列与编排引擎（`v0.1.4`，`Lin >= 0.22.0`）：提供可插拔的 `JobBroker` 后端、优先级调度、延迟与 Cron 周期任务、去重锁、死信队列管理、有界并发工作池与 Prometheus 指标导出。
 
 ## 核心特性
 
@@ -24,11 +24,11 @@
 
 ## 安装
 
-在 `lin.toml` 中添加依赖（要求 `lin = ">=0.22.0-rc.1"`）：
+在 `lin.toml` 中添加依赖（要求 `lin = ">=0.22.0"`）：
 
 ```toml
 [dependencies]
-queue = { pkg = "lin-community/queue", version = ">=0.1.2" }
+queue = { pkg = "lin-community/queue", version = ">=0.1.4" }
 ```
 
 ## 快速上手
@@ -60,19 +60,19 @@ let promText = stats.FormatPrometheus("app_jobs")
 
 ## 基准测试
 
-实测于 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`）：
+实测于 Apple Silicon（`aarch64-macos`，`Lin 0.22.0`，`lin bench --opt speed --time 100ms --samples 3 .`）：
 
-| 基准项 | `0.1.1` | `0.1.2` | 加速比 | 堆分配 (`0.1.1 -> 0.1.2`) |
-| --- | --- | --- | --- | --- |
-| `BenchJobQueueMemoryEnqueueDequeueAck` | `2.2 us` | **`1.5 us`** | **1.47×** | `1.1 KB / 9a` -> **`304 B / 5a`** |
-| `BenchJobQueueRedisWireEncode` | `3.1 us` | **`628.9 ns`** | **4.93×** | `1.2 KB / 24a` -> **`256 B / 1a`** |
-| `BenchJobQueuePrometheusStatsFormat` | `2.4 us` | **`1.7 us`** | **1.41×** | `2.2 KB / 6a` -> **`2.0 KB / 2a`** |
+| 基准项 | `0.1.4` 中位数 | 堆分配 |
+| --- | --- | --- |
+| `BenchJobQueueMemoryEnqueueDequeueAck` | **`1.6 us`** | `281 B / 5 allocs` |
+| `BenchJobQueueRedisWireEncode` | **`745.6 ns`** | `259 B / 1 alloc` |
+| `BenchJobQueuePrometheusStatsFormat` | **`1.8 us`** | `2.0 KB / 2 allocs` |
 
 ## 跨目标支持与状态说明
 
 - 已通过 `native --include-tests`、`x86_64-linux --include-tests`、`x86_64-windows --include-tests`、`wasm32-wasi`、`js-none` 零警告检查（`WorkerPool` 与基于 `cron` 的 `RecurringScheduler` 仅在 `HAS_THREADS` 下启用，`!HAS_THREADS` / `wasm32-wasi` 使用内置 5 字段无锁回退调度器，`LiveRedisExecutor` 需要 `HAS_NET`）。
 - 依赖：`lin-community/cron`（`>=0.1.2`）、`lin-community/db`（`>=0.2.0`）、`lin-community/redis`（`>=0.2.4`）。
-- **状态与限制**：单元测试、并发工作池（`--race`）与调度测试全部通过（`7/7`）。`RedisBroker` 与 `SqlBroker` 目前通过离线协议模拟器与 `MockDriver` 验证，尚未对接真实外部 Redis/Postgres/MySQL 实例进行联调。
+- **状态与限制**：单元测试、并发工作池（`--race`）、重试/DLQ 边界与调度测试全部通过（`8/8`）。`RedisBroker` 与 `SqlBroker` 目前通过离线协议模拟器与 `MockDriver` 验证，尚未对接真实外部 Redis/Postgres/MySQL 实例进行联调。
 
 ## 验证
 

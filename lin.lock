@@ -5,18 +5,18 @@ version = 1
 name = "cron"
 git = "https://github.com/lin-community/cron.git"
 requested = "version:>=0.1.2"
-rev = "8365290009a80c32b51fe64dac3af11d2d4956c0"
+rev = "3b39f2e5c8aecd8e1d7e81d6778edd71c47a5b0b"
 pkg = "lin-community/cron"
-version = "0.1.5"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "db"
 git = "https://github.com/lin-community/db.git"
 requested = "version:>=0.2.0"
-rev = "2e32a6de5eb6f3aca852e2e670d06bb7f07fb7d6"
+rev = "cdee22018d1662677501957c99b61a15413190ad"
 pkg = "lin-community/db"
-version = "0.2.3"
+version = "0.2.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["sql_builder"]
 
@@ -24,18 +24,18 @@ deps = ["sql_builder"]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "0110637cbefb8baa5005529a9624f7feb5946512"
+rev = "f911911a819c7fe4b0daafbfc1167fc91168328e"
 pkg = "lin-community/pqc"
-version = "0.2.5"
+version = "0.2.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "redis"
 git = "https://github.com/lin-community/redis.git"
 requested = "version:>=0.2.4"
-rev = "e8eddcb10eadaaf50141c7079f15c7071aff90e7"
+rev = "0647934058c5bffe9d74cc7d77f9076b08a7f633"
 pkg = "lin-community/redis"
-version = "0.2.8"
+version = "0.2.9"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["smart_socket", "tls"]
 
@@ -43,9 +43,9 @@ deps = ["smart_socket", "tls"]
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:^0.2.3"
-rev = "b07cb5adc70e85a88730c32eeef9bf3fc8f060b3"
+rev = "df525afb119d4926b3bc5d25fd7af09b3a323168"
 pkg = "lin-community/smart-socket"
-version = "0.2.8"
+version = "0.2.9"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -61,8 +61,8 @@ registry = "https://linlang-dev.github.io/packages"
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
 requested = "version:>=0.5.0"
-rev = "6c90be2a6df6f8ea8a85ed13ee0b8308b1f0128b"
+rev = "0c4afad6ffafc5a429ea908b55f1c18a10c14178"
 pkg = "lin-community/tls"
-version = "0.5.3"
+version = "0.5.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["pqc"]
